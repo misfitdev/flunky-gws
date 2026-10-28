@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 9 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Go quality and race
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-linux-x64-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: go-linux-x64-
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Verify modules
+        run: |
+          go mod verify
+          go mod tidy -diff
+      - name: Vet and build
+        run: |
+          go vet ./...
+          go build ./...
+      - name: Test with race detector and coverage
+        run: |
+          go test -race -count=1 -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -n 1
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: go-coverage
+          path: ${{ runner.temp }}/coverage.out
+          retention-days: 7
+      # One main-branch writer; PR and matrix jobs only restore this cache.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-linux-x64-${{ hashFiles('go.mod', 'go.sum') }}
+
+  sdk:
+    name: Official Go client / ${{ matrix.suite }}
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: directory
+            package: ./internal/directory
+            pattern: '^Test'
+          - suite: groups-settings
+            package: ./internal/server
+            pattern: '^(TestOfficialGroupsSettings|TestSettings)'
+          - suite: reports-and-watches
+            package: ./internal/server
+            pattern: '^(TestOfficialReports|TestOfficialDirectoryUserAndAliasWatches|TestReports)'
+          - suite: data-transfer
+            package: ./internal/server
+            pattern: '^TestOfficialDataTransfer'
+          - suite: organization
+            package: ./internal/server
+            pattern: '^(TestConfiguredOrganization|TestHealth)'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-linux-x64-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: go-linux-x64-
+      - name: Run official-client suite
+        env:
+          TEST_PACKAGE: ${{ matrix.package }}
+          TEST_PATTERN: ${{ matrix.pattern }}
+        run: go test -count=1 -v "$TEST_PACKAGE" -run "$TEST_PATTERN"
+
+  portable:
+    name: Go tests / ${{ matrix.os }}
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test
+        run: go test -count=1 ./...
+
+  security:
+    name: Dependency and workflow security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check workflow syntax
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Check reachable Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
+
+  container:
+    name: Hardened standalone container
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and start standalone emulator
+        run: docker compose up -d --build --wait --wait-timeout 120
+      - name: Check in-container health and hardening
+        run: |
+          container_id="$(docker compose ps -q floci-gws)"
+          docker exec "$container_id" /floci-gws --healthcheck
+          docker inspect "$container_id" | jq -e '
+            .[0] |
+            .Config.User == "65532:65532" and
+            .HostConfig.ReadonlyRootfs == true and
+            .HostConfig.Privileged == false and
+            (.HostConfig.CapDrop | index("ALL") != null) and
+            (.HostConfig.SecurityOpt | index("no-new-privileges:true") != null)
+          '
+      - name: Official-client workflow from host
+        run: go run ./cmd/standalone-smoke
+      - name: Build official-client application container
+        run: docker compose --profile smoke build standalone-smoke
+      - name: Official-client workflow from app container
+        run: docker compose --profile smoke run --rm --use-aliases standalone-smoke
+      - name: Verify graceful shutdown
+        run: |
+          container_id="$(docker compose ps -q floci-gws)"
+          docker stop --timeout 12 "$container_id"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container_id")" = 0
+      - name: Emulator logs on failure
+        if: failure()
+        run: docker compose logs --no-color floci-gws
+      - name: Remove standalone containers
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+  pr-conventions:
+    name: PR title and commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Conventional Commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|perf|revert|docs|style|chore|refactor|test|build|ci)(\([-a-zA-Z0-9_.,]+\))?!?: .+'
+          if ! [[ "$PR_TITLE" =~ $pattern ]]; then
+            echo "::error::PR title must use Conventional Commits"
+            exit 1
+          fi
+          failed=0
+          while IFS= read -r message; do
+            if ! [[ "$message" =~ $pattern ]]; then
+              echo "::error::Nonconforming commit message: $message"
+              failed=1
+            fi
+          done < <(git log --no-merges --format=%s "$BASE_SHA..$HEAD_SHA")
+          exit "$failed"

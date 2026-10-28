@@ -1,0 +1,39 @@
+services:
+  floci-gws:
+    build:
+      context: .
+      target: runtime
+    image: floci-gws:local
+    environment:
+      FLOCI_GWS_AUTH_MODE: local
+      FLOCI_GWS_DOMAIN: example.test
+      FLOCI_GWS_HTTP_CALLBACK_HOSTS: host.docker.internal,standalone-smoke
+    ports:
+      - "127.0.0.1:4590:4590"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
+    pids_limit: 128
+  standalone-smoke:
+    profiles:
+      - smoke
+    build:
+      context: .
+      target: smoke
+    image: floci-gws-smoke:local
+    environment:
+      FLOCI_GWS_ENDPOINT: http://floci-gws:4590/
+      FLOCI_GWS_DOMAIN: example.test
+      FLOCI_GWS_CALLBACK_HOST: standalone-smoke
+    depends_on:
+      floci-gws:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    user: "65532:65532"
