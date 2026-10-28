@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/misfitdev/floci-gws/internal/server"
+)
+
+func main() {
+	healthcheck := flag.Bool("healthcheck", false, "check the local HTTP health endpoint")
+	flag.Parse()
+	if *healthcheck {
+		if err := checkHealth(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if err := run(); err != nil {
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	if os.Getenv("FLOCI_GWS_AUTH_MODE") != "local" {
+		return errors.New("FLOCI_GWS_AUTH_MODE=local is required for the current test-only server")
+	}
+	addr := os.Getenv("FLOCI_GWS_ADDR")
+	if addr == "" {
+		addr = ":4590"
+	}
+	handler, err := server.HandlerForOrganization(os.Getenv("FLOCI_GWS_DOMAIN"))
+	if err != nil {
+		return fmt.Errorf("FLOCI_GWS_DOMAIN: %w", err)
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Error("graceful shutdown failed", "error", err)
+		}
+	}()
+	slog.Info("listening", "addr", addr, "auth_mode", "local")
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func checkHealth() error {
+	client := &http.Client{Timeout: 2 * time.Second}
+	addr := os.Getenv("FLOCI_GWS_ADDR")
+	if addr == "" {
+		addr = ":4590"
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid FLOCI_GWS_ADDR: %w", err)
+	}
+	request, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil)
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("health check returned %s", response.Status)
+	}
+	return nil
+}
