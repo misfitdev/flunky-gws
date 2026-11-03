@@ -2,8 +2,8 @@ package directory
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
-	"unicode/utf8"
 )
 
 const discussionLabel = "cloudidentity.googleapis.com/groups.discussion_forum"
@@ -25,17 +25,20 @@ func (d *Directory) ServeCloudIdentityHTTP(w http.ResponseWriter, r *http.Reques
 		}
 		key := r.URL.Query().Get("groupKey.id")
 		if key == "" {
-			err = bad("groupKey.id is required")
+			err = cloudIdentityInvalid("Error(1001): Entity Id must be set.", "group_key.id", true)
 			break
 		}
 		// EntityKey.id is an email address for a Google-managed group. A
 		// Directory resource ID is not an interchangeable lookup key.
 		if _, _, emailErr := email(key); emailErr != nil {
-			err = bad("groupKey.id must be a group email address")
+			err = cloudIdentityInvalid("Error(1002): Entity Id must be a valid email address when namespace is not specified.", "group_key.id", true)
 			break
 		}
 		group, lookupErr := d.lookup("group", key)
 		err = lookupErr
+		if lookupErr != nil {
+			err = cloudIdentityDenied(key)
+		}
 		if err == nil {
 			result = object{"name": "groups/" + str(group.data, "id")}
 		}
@@ -47,7 +50,11 @@ func (d *Directory) ServeCloudIdentityHTTP(w http.ResponseWriter, r *http.Reques
 		}
 		group := d.groups[id]
 		if group == nil {
-			err = missing("group not found")
+			if (!cloudIdentityID.MatchString(id) || id == "000000000000000") && !localGroupID.MatchString(id) {
+				err = cloudIdentityInvalid("Error(2033): Group resource name has the correct format of `groups/{group_id}`, but it contains an invalid `{group_id}`.", "name", true)
+			} else {
+				err = cloudIdentityGroupDenied("groups/" + id)
+			}
 			break
 		}
 		switch r.Method {
@@ -85,33 +92,42 @@ func cloudIdentityGroup(group *record) object {
 	if group.updatedAt != "" {
 		data["updateTime"] = group.updatedAt
 	}
-	if len(group.aliases) > 0 {
-		keys := make([]object, 0, len(group.aliases))
-		for _, alias := range group.aliases {
-			keys = append(keys, object{"id": alias})
-		}
-		data["additionalGroupKeys"] = keys
+	keys := []object{{"id": str(group.data, "email")}}
+	for _, alias := range group.aliases {
+		keys = append(keys, object{"id": alias})
 	}
+	data["additionalGroupKeys"] = keys
 	return data
 }
 
 func (d *Directory) patchCloudIdentityGroup(r *http.Request, group *record) (any, int, error) {
 	mask := r.URL.Query().Get("updateMask")
 	if mask == "" {
-		return nil, 0, bad("updateMask is required")
-	}
-	fields := map[string]bool{}
-	for field := range strings.SplitSeq(mask, ",") {
-		switch field {
-		case "display_name", "description", "labels":
-			fields[field] = true
-		default:
-			return nil, 0, bad("invalid updateMask field: " + field)
-		}
+		return nil, 0, cloudIdentityInvalid("Request contains an invalid argument.", "", false)
 	}
 	body, err := decode(r)
 	if err != nil {
 		return nil, 0, err
+	}
+	fields := map[string]bool{}
+	for field := range strings.SplitSeq(mask, ",") {
+		switch field {
+		case "displayName":
+			fields["display_name"] = true
+		case "display_name", "description", "labels":
+			fields[field] = true
+		case "groupKey", "group_key":
+			if strings.Contains(mask, ",") {
+				return nil, 0, cloudIdentityInvalid("input fields specified are not valid, e.g. resource.group_key can not be specified with other fields", "", true)
+			}
+			key, _ := body["groupKey"].(map[string]any)
+			if str(key, "id") == "" {
+				return nil, 0, cloudIdentityInvalid("Error(1001): Entity Id must be set.", "resource.group_key.id", true)
+			}
+			return nil, 0, unsupported("Cloud Identity groupKey updates are not modeled")
+		default:
+			return nil, 0, bad("invalid updateMask field: " + field)
+		}
 	}
 	if err := checkInputFields(body, "cloudidentity:Group"); err != nil {
 		return nil, 0, err
@@ -119,8 +135,8 @@ func (d *Directory) patchCloudIdentityGroup(r *http.Request, group *record) (any
 	labels := group.labels
 	if fields["labels"] {
 		raw, ok := body["labels"].(map[string]any)
-		if !ok {
-			return nil, 0, bad("labels are required")
+		if !ok || len(raw) == 0 {
+			return nil, 0, cloudIdentityInvalid("resource.labels not found", "", true)
 		}
 		labels = make(map[string]string, len(raw))
 		for key, value := range raw {
@@ -128,20 +144,20 @@ func (d *Directory) patchCloudIdentityGroup(r *http.Request, group *record) (any
 				if key == "cloudidentity.googleapis.com/groups.locked" || key == "cloudidentity.googleapis.com/groups.dynamic" || key == "system/groups/external" {
 					return nil, 0, unsupported("group label is not modeled: " + key)
 				}
-				return nil, 0, bad("invalid group label: " + key)
+				return nil, 0, cloudIdentityInvalid("Error(2013): Group label key '"+key+"' is invalid. ", "resource.labels", true)
 			}
 			text, ok := value.(string)
 			if !ok || text != "" {
-				return nil, 0, bad("group labels must have empty string values")
+				return nil, 0, cloudIdentityInvalid("Error(2014): Group label value '"+text+"' is invalid.", "resource.labels", true)
 			}
 			labels[key] = text
 		}
 		if _, ok := labels[discussionLabel]; !ok {
-			return nil, 0, bad("discussion_forum label is required")
+			return nil, 0, cloudIdentityInvalid("resource.labels only supports adding cloudidentity.googleapis.com/groups.security label to a group with cloudidentity.googleapis.com/groups.discussion_forum or cloudidentity.googleapis.com/groups.non_emailable label", "", true)
 		}
 		if _, wasSecurity := group.labels[securityLabel]; wasSecurity {
 			if _, stillSecurity := labels[securityLabel]; !stillSecurity {
-				return nil, 0, bad("security label cannot be removed")
+				return nil, 0, cloudIdentityInvalid("Error(2022): Removing labels is not supported.", "resource.labels", true)
 			}
 		}
 		if _, security := labels[securityLabel]; security {
@@ -166,7 +182,7 @@ func (d *Directory) patchCloudIdentityGroup(r *http.Request, group *record) (any
 		if value, ok := body["description"]; ok && value != nil {
 			var valid bool
 			description, valid = value.(string)
-			if !valid || utf8.RuneCountInString(description) > 4096 {
+			if !valid {
 				return nil, 0, bad("invalid description")
 			}
 		} else {
@@ -185,8 +201,12 @@ func (d *Directory) patchCloudIdentityGroup(r *http.Request, group *record) (any
 		d.recordActivityLocked("CHANGE_GROUP_DESCRIPTION", "GROUP", group.domain, str(group.data, "id"), "", "", "")
 	}
 	response := cloudIdentityGroup(group)
+	// Live patches return a typed Group with an empty groupKey. A fresh get
+	// supplies the address and additionalGroupKeys; clients must read it back.
+	response["groupKey"] = object{}
+	delete(response, "additionalGroupKeys")
 	response["@type"] = "type.googleapis.com/google.apps.cloudidentity.groups.v1.Group"
-	return object{"name": "operations/" + d.id(), "done": true, "response": response}, http.StatusOK, nil
+	return object{"done": true, "response": response}, http.StatusOK, nil
 }
 
 func (d *Directory) validateSecurityMembers(group *record) error {
@@ -194,12 +214,39 @@ func (d *Directory) validateSecurityMembers(group *record) error {
 		if str(member.data, "type") == "GROUP" {
 			child := d.groups[str(member.data, "id")]
 			if child == nil || child.customer != group.customer {
-				return bad("security groups may only contain same-organization security groups")
+				return cloudIdentitySecurityPrecondition(str(group.data, "id"))
 			}
 			if _, security := child.labels[securityLabel]; !security {
-				return bad("member groups must be security groups")
+				return cloudIdentitySecurityPrecondition(str(group.data, "id"))
 			}
+		} else if d.users[str(member.data, "id")] == nil {
+			return unsupported("Google-account association for external security-group members is not modeled")
 		}
 	}
 	return nil
+}
+
+var cloudIdentityID = regexp.MustCompile(`^0[a-z0-9]{14}$`)
+var localGroupID = regexp.MustCompile(`^[1-9][0-9]*$`)
+
+type cloudIdentityError struct {
+	*apiError
+	field   string
+	detail  bool
+	details []object
+}
+
+func (e *cloudIdentityError) Unwrap() error { return e.apiError }
+func cloudIdentityInvalid(message, field string, detail bool) error {
+	return &cloudIdentityError{apiError: &apiError{status: 400, reason: "badRequest", text: message, googleStatus: "INVALID_ARGUMENT"}, field: field, detail: detail}
+}
+func cloudIdentityDenied(resource string) error {
+	return &cloudIdentityError{apiError: &apiError{status: 403, reason: "forbidden", text: "Error(2028): Permission denied for resource " + resource + " (or it may not exist).", googleStatus: "PERMISSION_DENIED"}}
+}
+func cloudIdentityGroupDenied(name string) error {
+	message := "Error(2017): Permission denied for group resource '" + name + "' (or it may not exist)."
+	return &cloudIdentityError{apiError: &apiError{status: 403, reason: "forbidden", text: message, googleStatus: "PERMISSION_DENIED"}, details: []object{{"@type": "type.googleapis.com/google.rpc.ResourceInfo", "description": message, "owner": "domain:cloudidentity.googleapis.com", "resourceName": name, "resourceType": "cloudidentity.googleapis.com/Group"}}}
+}
+func cloudIdentitySecurityPrecondition(id string) error {
+	return &cloudIdentityError{apiError: &apiError{status: 400, reason: "failedPrecondition", text: "Error(2021): Group 'groups/" + id + "' has one or more child groups that are not Security Groups in your organization.", googleStatus: "FAILED_PRECONDITION"}}
 }

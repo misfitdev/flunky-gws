@@ -53,5 +53,20 @@ func writeServiceError(w http.ResponseWriter, err error) {
 			status = "INTERNAL"
 		}
 	}
-	writeJSON(w, ae.status, object{"error": object{"code": ae.status, "message": ae.text, "status": status}})
+	body := object{"code": ae.status, "message": ae.text, "status": status}
+	var cloudError *cloudIdentityError
+	if errors.As(err, &cloudError) {
+		body["errors"] = []object{{"domain": "global", "message": ae.text, "reason": ae.reason}}
+		if len(cloudError.details) > 0 {
+			body["details"] = cloudError.details
+		}
+		if cloudError.detail {
+			detail := object{"@type": "type.googleapis.com/google.rpc.BadRequest"}
+			if cloudError.field != "" {
+				detail["fieldViolations"] = []object{{"description": ae.text, "field": cloudError.field}}
+			}
+			body["details"] = []object{detail}
+		}
+	}
+	writeJSON(w, ae.status, object{"error": body})
 }
