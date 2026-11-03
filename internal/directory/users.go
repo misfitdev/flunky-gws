@@ -1,11 +1,14 @@
 package directory
 
 import (
+	"encoding/hex"
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 func (d *Directory) usersRoute(r *http.Request, path []string) (any, int, error) {
@@ -103,9 +106,57 @@ func validUserName(value any) bool {
 	if !ok {
 		return false
 	}
-	_, given := name["givenName"].(string)
-	_, family := name["familyName"].(string)
-	return given && family
+	given, givenOK := name["givenName"].(string)
+	family, familyOK := name["familyName"].(string)
+	return givenOK && familyOK && given != "" && family != "" && utf8.RuneCountInString(given) <= 60 && utf8.RuneCountInString(family) <= 60
+}
+
+func computeFullName(data object) {
+	if name, ok := data["name"].(map[string]any); ok {
+		name["fullName"] = strings.TrimSpace(str(name, "givenName") + " " + str(name, "familyName"))
+	}
+}
+
+func validatePassword(body object, required bool) error {
+	raw, present := body["password"]
+	if !present || raw == nil {
+		if required {
+			return bad("password is required")
+		}
+		return nil
+	}
+	password, ok := raw.(string)
+	if !ok {
+		return bad("invalid password")
+	}
+	hash := str(body, "hashFunction")
+	switch hash {
+	case "":
+		if len(password) < 8 || len(password) > 100 {
+			return bad("password must contain 8 to 100 ASCII characters")
+		}
+		for _, ch := range password {
+			if ch > 127 {
+				return bad("password must contain ASCII characters")
+			}
+		}
+	case "MD5", "SHA-1":
+		want := 32
+		if hash == "SHA-1" {
+			want = 40
+		}
+		if len(password) != want {
+			return bad("invalid password hash")
+		}
+		if _, err := hex.DecodeString(password); err != nil {
+			return bad("invalid password hash")
+		}
+	case "crypt":
+		return unsupported("crypt password validation is not implemented")
+	default:
+		return bad("invalid hashFunction")
+	}
+	return nil
 }
 
 func validUserNameChange(current object, value any, partial bool) bool {
@@ -148,6 +199,16 @@ func (d *Directory) insertUser(r *http.Request) (any, int, error) {
 	if !validUserName(body["name"]) {
 		return nil, 0, bad("givenName and familyName are required")
 	}
+	if err := validatePassword(body, true); err != nil {
+		return nil, 0, err
+	}
+	for _, field := range []string{"archived", "suspended", "changePasswordAtNextLogin"} {
+		if raw, ok := body[field]; ok {
+			if _, valid := raw.(bool); !valid {
+				return nil, 0, bad("invalid " + field)
+			}
+		}
+	}
 	if _, exists := d.emails[address]; exists {
 		return nil, 0, conflict("email already exists")
 	}
@@ -156,6 +217,7 @@ func (d *Directory) insertUser(r *http.Request) (any, int, error) {
 	}
 	id := d.id()
 	data := writableUser(body)
+	computeFullName(data)
 	data["id"] = id
 	data["primaryEmail"] = address
 	data["customerId"] = customer(domain)
@@ -244,8 +306,11 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 			}
 		}
 	}
-	if raw, ok := body["name"]; ok && !validUserNameChange(user.data, raw, r.Method == http.MethodPatch) {
+	if raw, ok := body["name"]; ok && !validUserNameChange(user.data, raw, true) {
 		return nil, 0, bad("invalid name")
+	}
+	if err := validatePassword(body, false); err != nil {
+		return nil, 0, err
 	}
 	if raw, ok := body["archived"]; ok {
 		if _, valid := raw.(bool); !valid {
@@ -268,18 +333,15 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 	oldAddress := str(user.data, "primaryEmail")
 	wasArchived := user.data["archived"] == true
 	wasSuspended := user.data["suspended"] == true
-	if r.Method == http.MethodPut {
-		// A full update replaces writable profile fields while retaining identity and lifecycle state.
-		for key := range user.data {
-			if !slices.Contains(userOutputOnly, key) && key != "primaryEmail" && key != "name" && key != "archived" && key != "suspended" && key != "orgUnitPath" {
-				delete(user.data, key)
-			}
-		}
-	}
+	// Directory users.update explicitly supports patch semantics: omitted
+	// profile fields are preserved for PUT as well as PATCH.
 	merge(user.data, value)
+	computeFullName(user.data)
 	user.data["primaryEmail"] = newAddress
 	if newAddress != oldAddress {
-		delete(d.emails, oldAddress)
+		user.aliases = append(user.aliases, oldAddress)
+		slices.Sort(user.aliases)
+		user.data["aliases"] = slices.Clone(user.aliases)
 		d.emails[newAddress] = ref{"user", str(user.data, "id")}
 	}
 	if user.data["archived"] == true && !wasArchived {
@@ -293,6 +355,9 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 		delete(user.data, "suspensionTime")
 	}
 	user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
+	if newAddress != oldAddress {
+		d.refreshMemberEmail(str(user.data, "id"), newAddress)
+	}
 	changed := false
 	for key := range value {
 		if !reflect.DeepEqual(previous[key], user.data[key]) {
@@ -378,6 +443,9 @@ func (d *Directory) makeAdmin(r *http.Request, user *record) (any, int, error) {
 
 func (d *Directory) listUsers(r *http.Request) (any, int, error) {
 	q := r.URL.Query()
+	if err := validateUserQuery(q.Get("query")); err != nil {
+		return nil, 0, err
+	}
 	if event := q.Get("event"); event != "" {
 		return nil, 0, &apiError{status: 501, reason: "notImplemented", text: "event-filtered user lists are not implemented"}
 	}
@@ -467,7 +535,10 @@ func matchesUserQuery(data object, query string) bool {
 	}
 	key, value, ok := strings.Cut(query, "=")
 	if !ok {
-		return matchesQuery(data, query)
+		if strings.HasPrefix(query, "email:") {
+			return strings.Contains(strings.ToLower(str(data, "primaryEmail")), strings.ToLower(strings.Trim(strings.TrimPrefix(query, "email:"), "'\"")))
+		}
+		return false
 	}
 	value = strings.Trim(value, "'\"")
 	switch key {
@@ -482,6 +553,26 @@ func matchesUserQuery(data object, query string) bool {
 	default:
 		return false
 	}
+}
+
+var userQueryPattern = regexp.MustCompile(`^(email:|email=|isSuspended=|isArchived=|orgUnitPath=)('[^']*'|"[^"]*"|[^\s]+)$`)
+
+func validateUserQuery(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if !userQueryPattern.MatchString(raw) || strings.Contains(raw, "*") {
+		return unsupported("compound queries and this user search predicate are not implemented")
+	}
+	key, value, ok := strings.Cut(raw, "=")
+	if ok && (key == "isSuspended" || key == "isArchived") {
+		value = strings.Trim(value, "'\"")
+		if value != "true" && value != "false" {
+			return bad("invalid boolean user search value")
+		}
+	}
+	return nil
 }
 
 func (d *Directory) photoRoute(r *http.Request, user *record) (any, int, error) {

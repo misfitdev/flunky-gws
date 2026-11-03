@@ -23,11 +23,15 @@ func (d *Directory) membersRoute(r *http.Request, group *record, path []string) 
 			}
 		}
 		if member == nil {
-			return nil, 0, missing("member not found")
+			return nil, 0, missing("Resource Not Found: memberKey")
 		}
 		switch r.Method {
 		case http.MethodGet:
-			return clone(member.data), 200, nil
+			data := clone(member.data)
+			if str(data, "delivery_settings") == "" {
+				data["delivery_settings"] = "ALL_MAIL"
+			}
+			return data, 200, nil
 		case http.MethodPut, http.MethodPatch:
 			return d.changeMember(r, group, member)
 		case http.MethodDelete:
@@ -52,6 +56,15 @@ func findMember(group *record, key string) *record {
 	return nil
 }
 
+func (d *Directory) refreshMemberEmail(id, address string) {
+	for _, group := range d.groups {
+		if member := group.members[id]; member != nil {
+			member.data["email"] = address
+			member.data["etag"] = etag(id, d.next)
+		}
+	}
+}
+
 func validRole(role string) bool {
 	return role == "OWNER" || role == "MANAGER" || role == "MEMBER"
 }
@@ -65,25 +78,47 @@ func (d *Directory) insertMember(r *http.Request, group *record) (any, int, erro
 	if err != nil {
 		return nil, 0, err
 	}
+	requestedType := str(body, "type")
+	if raw, ok := body["type"]; ok && raw != nil {
+		if _, valid := raw.(string); !valid {
+			return nil, 0, bad("invalid member type")
+		}
+	}
+	if requestedType == "CUSTOMER" {
+		return nil, 0, unsupported("customer-wide group memberships are not implemented")
+	}
+	if requestedType != "" && requestedType != "USER" && requestedType != "GROUP" {
+		return nil, 0, bad("invalid member type")
+	}
 	address, _, err := email(str(body, "email"))
 	if err != nil {
 		return nil, 0, err
 	}
 	if findMember(group, address) != nil {
-		return nil, 0, conflict("member already exists")
+		return nil, 0, conflict("Member already exists.")
 	}
 	role := str(body, "role")
+	if raw, ok := body["role"]; ok && raw != nil {
+		if _, valid := raw.(string); !valid {
+			return nil, 0, bad("invalid member role")
+		}
+	}
 	if role == "" {
 		role = "MEMBER"
 	}
 	if !validRole(role) {
-		return nil, 0, bad("invalid member role")
+		return nil, 0, bad("Invalid value for: " + role + " is not a valid value")
 	}
 	delivery := str(body, "delivery_settings")
-	if delivery != "" && !validDelivery(delivery) {
-		return nil, 0, bad("invalid delivery_settings")
+	if raw, ok := body["delivery_settings"]; ok && raw != nil {
+		if _, valid := raw.(string); !valid {
+			return nil, 0, bad("invalid delivery_settings")
+		}
 	}
-	memberType, id := "EXTERNAL", ""
+	if delivery != "" && !validDelivery(delivery) {
+		return nil, 0, bad("Invalid value for: " + delivery + " is not a valid value")
+	}
+	memberType, id := "USER", ""
 	if owner, ok := d.emails[address]; ok {
 		ownerRecord := d.users[owner.id]
 		if owner.kind == "group" {
@@ -93,7 +128,23 @@ func (d *Directory) insertMember(r *http.Request, group *record) (any, int, erro
 			memberType, id = strings.ToUpper(owner.kind), owner.id
 		}
 	}
+	if requestedType != "" && requestedType != memberType {
+		if id == "" && requestedType == "GROUP" {
+			return nil, 0, unsupported("external group identity and security labels are not modeled")
+		}
+		return nil, 0, bad("member type does not match the modeled identity")
+	}
+	if id == "" {
+		if _, security := group.labels[securityLabel]; security {
+			return nil, 0, unsupported("Google-account association for external security-group members is not modeled")
+		}
+	}
 	if memberType == "GROUP" {
+		if _, security := group.labels[securityLabel]; security {
+			if _, childSecurity := d.groups[id].labels[securityLabel]; !childSecurity {
+				return nil, 0, bad("member groups must be security groups")
+			}
+		}
 		if id == str(group.data, "id") {
 			return nil, 0, cycle("Cyclic memberships not allowed: " + str(group.data, "email"))
 		}
@@ -105,7 +156,7 @@ func (d *Directory) insertMember(r *http.Request, group *record) (any, int, erro
 		id = d.id()
 	}
 	if group.members[id] != nil {
-		return nil, 0, conflict("member already exists")
+		return nil, 0, conflict("Member already exists.")
 	}
 	data := object{
 		"kind": "admin#directory#member", "id": id, "email": address,
@@ -148,13 +199,13 @@ func (d *Directory) changeMember(r *http.Request, group, member *record) (any, i
 	if raw, ok := body["role"]; ok {
 		role, valid := raw.(string)
 		if !valid || !validRole(role) {
-			return nil, 0, bad("invalid member role")
+			return nil, 0, bad("Invalid value for: " + role + " is not a valid value")
 		}
 	}
 	if raw, ok := body["delivery_settings"]; ok {
 		value, valid := raw.(string)
 		if !valid || !validDelivery(value) {
-			return nil, 0, bad("invalid delivery_settings")
+			return nil, 0, bad("Invalid value for: " + value + " is not a valid value")
 		}
 	}
 	oldRole, oldDelivery := str(member.data, "role"), str(member.data, "delivery_settings")
@@ -189,7 +240,9 @@ func (d *Directory) listMembers(r *http.Request, group *record) (any, int, error
 		if len(roles) > 0 && !roles[str(member.data, "role")] {
 			continue
 		}
-		items = append(items, clone(member.data))
+		data := clone(member.data)
+		delete(data, "delivery_settings")
+		items = append(items, data)
 	}
 	if q.Get("includeDerivedMembership") == "true" {
 		seen := map[string]bool{}

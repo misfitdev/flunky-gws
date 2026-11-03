@@ -47,7 +47,7 @@ func TestActivityAndWatchQueueCommitAndIsolation(t *testing.T) {
 	makeWatch := func(id, groupID string, active bool, expires time.Time) *watchRegistration {
 		watch := &watchRegistration{
 			channel: object{"id": id}, kind: "reports", application: "admin", userKey: "all",
-			eventName: "CHANGE_GROUP_NAME", groupIDFilter: groupID, expires: expires,
+			eventName: "CHANGE_GROUP_NAME", filterParameter: "GROUP_EMAIL", filterResourceID: str(d.groups[groupID].data, "email"), expires: expires,
 			queue: make(chan notice, 4),
 		}
 		watch.active.Store(active)

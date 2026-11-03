@@ -61,11 +61,11 @@ func TestOfficialDataTransferDriveAndCalendarOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldOwner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "old@example.test", Name: &directory.UserName{GivenName: "Old", FamilyName: "Owner"}}).Do()
+	oldOwner, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "old@example.test", Name: &directory.UserName{GivenName: "Old", FamilyName: "Owner"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
-	newOwner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "new@example.test", Name: &directory.UserName{GivenName: "New", FamilyName: "Owner"}}).Do()
+	newOwner, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "new@example.test", Name: &directory.UserName{GivenName: "New", FamilyName: "Owner"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,11 +164,11 @@ func TestOfficialDataTransferSelectionAndValidation(t *testing.T) {
 	ctx := context.Background()
 	dir, _ := directory.NewService(ctx, option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
 	api, _ := datatransfer.NewService(ctx, option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
-	oldOwner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "old@example.test", Name: &directory.UserName{GivenName: "Old", FamilyName: "Owner"}}).Do()
+	oldOwner, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "old@example.test", Name: &directory.UserName{GivenName: "Old", FamilyName: "Owner"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
-	newOwner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "new@example.test", Name: &directory.UserName{GivenName: "New", FamilyName: "Owner"}}).Do()
+	newOwner, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "new@example.test", Name: &directory.UserName{GivenName: "New", FamilyName: "Owner"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,11 +247,11 @@ func TestOfficialDataTransferPartialFailureAndCalendarDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldOwner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "source@example.test", Name: &directory.UserName{GivenName: "Source", FamilyName: "User"}}).Do()
+	oldOwner, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "source@example.test", Name: &directory.UserName{GivenName: "Source", FamilyName: "User"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
-	newOwner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "destination@example.test", Name: &directory.UserName{GivenName: "Destination", FamilyName: "User"}}).Do()
+	newOwner, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "destination@example.test", Name: &directory.UserName{GivenName: "Destination", FamilyName: "User"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}

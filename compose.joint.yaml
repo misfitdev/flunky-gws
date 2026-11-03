@@ -1,0 +1,66 @@
+# Repository-owned joint SDK validation; no downstream application is required.
+services:
+  floci-gws:
+    build:
+      context: .
+      target: runtime
+    image: floci-gws:joint
+    environment:
+      FLOCI_GWS_AUTH_MODE: local
+      FLOCI_GWS_DOMAIN: example.test
+      FLOCI_GWS_STORAGE_MODE: sqlite
+      FLOCI_GWS_DB_PATH: /state/workspace.db
+      FLOCI_GWS_HTTP_CALLBACK_HOSTS: workspace-e2e,standalone-smoke
+    volumes: [workspace-state:/state]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: '65532:65532'
+    pids_limit: 128
+  floci-gcp:
+    user: '1001:0'
+    image: floci/floci-gcp@sha256:d02e70407d6b37c3e24e31b5ccf100606735cba4f84fd476708b35afd052abb3
+    environment:
+      FLOCI_GCP_HOSTNAME: floci-gcp
+      FLOCI_GCP_BASE_URL: http://floci-gcp:4588
+      FLOCI_GCP_STORAGE_MODE: persistent
+      FLOCI_GCP_STORAGE_PERSISTENT_PATH: /app/data
+    volumes: [gcp-state:/app/data]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  workspace-e2e:
+    profiles: [e2e]
+    build:
+      context: .
+      target: e2e
+    image: floci-gws-e2e:local
+    environment:
+      FLOCI_GWS_ENDPOINT: http://floci-gws:4590/
+      FLOCI_GCP_ENDPOINT: http://floci-gcp:4588/
+    volumes: [e2e-evidence:/evidence]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: '65532:65532'
+  standalone-smoke:
+    profiles: [smoke]
+    build:
+      context: .
+      target: smoke
+    image: floci-gws-smoke:joint
+    environment:
+      FLOCI_GWS_ENDPOINT: http://floci-gws:4590/
+      FLOCI_GWS_DOMAIN: example.test
+      FLOCI_GWS_CALLBACK_HOST: standalone-smoke
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: '65532:65532'
+volumes:
+  workspace-state:
+  gcp-state:
+  e2e-evidence:
+
+networks:
+  default:
+    internal: true

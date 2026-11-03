@@ -40,9 +40,30 @@ func run() error {
 	if addr == "" {
 		addr = ":4590"
 	}
-	handler, err := server.HandlerForOrganization(os.Getenv("FLOCI_GWS_DOMAIN"))
+	mode := os.Getenv("FLOCI_GWS_STORAGE_MODE")
+	if mode == "" {
+		mode = "memory"
+	}
+	var handler http.Handler
+	var closeStore func() error
+	var err error
+	switch mode {
+	case "memory":
+		handler, err = server.HandlerForOrganization(os.Getenv("FLOCI_GWS_DOMAIN"))
+	case "sqlite":
+		handler, closeStore, err = server.HandlerForOrganizationSQLite(os.Getenv("FLOCI_GWS_DOMAIN"), os.Getenv("FLOCI_GWS_DB_PATH"))
+	default:
+		return errors.New("FLOCI_GWS_STORAGE_MODE must be memory or sqlite")
+	}
 	if err != nil {
-		return fmt.Errorf("FLOCI_GWS_DOMAIN: %w", err)
+		return fmt.Errorf("initialize state: %w", err)
+	}
+	if closeStore != nil {
+		defer func() {
+			if err := closeStore(); err != nil {
+				slog.Error("close state", "error", err)
+			}
+		}()
 	}
 	srv := &http.Server{
 		Addr:              addr,

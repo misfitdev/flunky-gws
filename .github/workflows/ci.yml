@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [main]
+  merge_group:
   workflow_dispatch:
   schedule:
     - cron: '17 9 * * 1'
@@ -91,6 +92,18 @@ jobs:
           - suite: data-transfer
             package: ./internal/server
             pattern: '^TestOfficialDataTransfer'
+          - suite: cloud-identity
+            package: ./internal/server
+            pattern: '^TestOfficialCloudIdentity'
+          - suite: sheets
+            package: ./internal/server
+            pattern: '^TestOfficialSheets'
+          - suite: persistence
+            package: ./internal/server
+            pattern: '^(TestPersistent|TestOfficialWatchEventPayloads)'
+          - suite: recorded-live-contracts
+            package: ./cmd/...
+            pattern: '^TestOfficial.*RecordedLive'
           - suite: organization
             package: ./internal/server
             pattern: '^(TestConfiguredOrganization|TestHealth)'
@@ -190,12 +203,35 @@ jobs:
           container_id="$(docker compose ps -q floci-gws)"
           docker stop --timeout 12 "$container_id"
           test "$(docker inspect --format '{{.State.ExitCode}}' "$container_id")" = 0
+      - name: Verify SQLite volume after forced stop
+        run: |
+          docker compose -f compose.yaml -f compose.persistence.yaml up -d --build --wait --wait-timeout 120 floci-gws
+          curl --fail --silent --show-error -X POST http://127.0.0.1:4590/admin/directory/v1/groups \
+            -H 'Content-Type: application/json' \
+            --data '{"email":"persistent@example.test","name":"Persistent"}'
+          container_id="$(docker compose -f compose.yaml -f compose.persistence.yaml ps -q floci-gws)"
+          docker kill "$container_id"
+          docker compose -f compose.yaml -f compose.persistence.yaml up -d --no-build --wait --wait-timeout 120 floci-gws
+          curl --fail --silent --show-error http://127.0.0.1:4590/admin/directory/v1/groups/1 |
+            jq -e '.email == "persistent@example.test"'
       - name: Emulator logs on failure
         if: failure()
-        run: docker compose logs --no-color floci-gws
+        run: docker compose -f compose.yaml -f compose.persistence.yaml logs --no-color floci-gws
       - name: Remove standalone containers
         if: always()
-        run: docker compose down --volumes --remove-orphans
+        run: docker compose -f compose.yaml -f compose.persistence.yaml down --volumes --remove-orphans
+
+  e2e:
+    name: Workspace E2E gate
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run repository-owned E2E
+        run: python3 scripts/e2e
 
   pr-conventions:
     name: PR title and commits

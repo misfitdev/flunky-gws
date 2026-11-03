@@ -28,7 +28,7 @@ func TestConfiguredOrganizationBoundaryWithOfficialDirectoryClient(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dir.Users.Insert(&directory.User{PrimaryEmail: "local@example.test", Name: &directory.UserName{GivenName: "Local", FamilyName: "User"}}).Do(); err != nil {
+	if _, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "local@example.test", Name: &directory.UserName{GivenName: "Local", FamilyName: "User"}}).Do(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := dir.Members.Insert(group.Id, &directory.Member{Email: "outside@other.test", Role: "MEMBER"}).Do(); err != nil {
@@ -37,7 +37,7 @@ func TestConfiguredOrganizationBoundaryWithOfficialDirectoryClient(t *testing.T)
 	if _, err := dir.Groups.Insert(&directory.Group{Name: "floci-gcp-foreign", Email: "floci-gcp-foreign@other.test"}).Do(); err == nil {
 		t.Fatal("foreign group creation succeeded")
 	}
-	if _, err := dir.Users.Insert(&directory.User{PrimaryEmail: "foreign@other.test", Name: &directory.UserName{GivenName: "Foreign", FamilyName: "User"}}).Do(); err == nil {
+	if _, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "foreign@other.test", Name: &directory.UserName{GivenName: "Foreign", FamilyName: "User"}}).Do(); err == nil {
 		t.Fatal("foreign user creation succeeded")
 	}
 	if _, err := dir.Groups.List().Domain("other.test").Do(); err == nil {
