@@ -1,0 +1,12 @@
+# Expose the joint stack to applications running on the Docker host.
+services:
+  floci-gws:
+    ports: ['127.0.0.1:${FLOCI_GWS_DEV_PORT:-4590}:4590']
+    environment:
+      FLOCI_GWS_HTTP_CALLBACK_HOSTS: host.docker.internal,workspace-e2e,standalone-smoke
+    extra_hosts: ['host.docker.internal:host-gateway']
+  floci-gcp:
+    ports: ['127.0.0.1:${FLOCI_GCP_DEV_PORT:-4588}:4588']
+networks:
+  default:
+    internal: false
