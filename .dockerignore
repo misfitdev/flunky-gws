@@ -1,5 +1,4 @@
-.git
-.beads
+.*
 docs
 README.md
 CONTRIBUTING.md
