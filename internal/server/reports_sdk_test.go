@@ -78,7 +78,7 @@ func TestOfficialReportsActivitiesWatchAndStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := nextNotice(t, notices, "exists"); got.Get("X-Goog-Message-Number") != "2" {
+	if got := nextNotice(t, notices, "CREATE_GROUP"); got.Get("X-Goog-Message-Number") != "2" {
 		t.Fatalf("event sequence = %#v", got)
 	}
 	items, err := rep.Activities.List("all", "admin").EventName("CREATE_GROUP").Do()
@@ -115,11 +115,11 @@ func TestOfficialDirectoryUserAndAliasWatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextNotice(t, notices, "sync")
-	user, err := dir.Users.Insert(&directory.User{PrimaryEmail: "watch@example.test", Name: &directory.UserName{GivenName: "Watch", FamilyName: "User"}}).Do()
+	user, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "watch@example.test", Name: &directory.UserName{GivenName: "Watch", FamilyName: "User"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := nextNotice(t, notices, "exists"); got.Get("X-Goog-Channel-ID") != usersWatch.Id {
+	if got := nextNotice(t, notices, "add"); got.Get("X-Goog-Channel-ID") != usersWatch.Id {
 		t.Fatalf("user notice = %#v", got)
 	}
 	aliasWatch, err := dir.Users.Aliases.Watch(user.Id, &directory.Channel{Id: "aliases-1", Address: callback.URL, Type: "web_hook", Token: "alias-token"}).Event("add").Do()
@@ -130,7 +130,7 @@ func TestOfficialDirectoryUserAndAliasWatches(t *testing.T) {
 	if _, err := dir.Users.Aliases.Insert(user.Id, &directory.Alias{Alias: "watch-alias@example.test"}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	if got := nextNotice(t, notices, "exists"); got.Get("X-Goog-Channel-ID") != aliasWatch.Id {
+	if got := nextNotice(t, notices, "add"); got.Get("X-Goog-Channel-ID") != aliasWatch.Id {
 		t.Fatalf("alias notice = %#v", got)
 	}
 	if err := dir.Channels.Stop(aliasWatch).Do(); err != nil {
@@ -151,7 +151,7 @@ func TestOfficialDirectoryUserAndAliasWatches(t *testing.T) {
 	if _, err := dir.Users.Patch(user.Id, &directory.User{RecoveryEmail: "recovery@example.test"}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	if got := nextNotice(t, notices, "exists"); got.Get("X-Goog-Channel-ID") != updateWatch.Id {
+	if got := nextNotice(t, notices, "update"); got.Get("X-Goog-Channel-ID") != updateWatch.Id {
 		t.Fatalf("user update notice = %#v", got)
 	}
 	rep, err := reports.NewService(context.Background(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
@@ -171,7 +171,7 @@ func TestReportsFailedMutationExpiryAndRetry(t *testing.T) {
 	notices := make(chan http.Header, 32)
 	callback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		notices <- r.Header.Clone()
-		if r.Header.Get("X-Goog-Resource-State") == "exists" && attempts.Add(1) == 1 {
+		if r.Header.Get("X-Goog-Resource-State") == "CREATE_GROUP" && attempts.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -193,8 +193,8 @@ func TestReportsFailedMutationExpiryAndRetry(t *testing.T) {
 	if _, err := dir.Groups.Insert(&directory.Group{Email: "floci-gcp-retry@example.test", Name: "floci-gcp-retry"}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	first := nextNotice(t, notices, "exists")
-	second := nextNotice(t, notices, "exists")
+	first := nextNotice(t, notices, "CREATE_GROUP")
+	second := nextNotice(t, notices, "CREATE_GROUP")
 	if first.Get("X-Goog-Message-Number") != second.Get("X-Goog-Message-Number") {
 		t.Fatalf("retry changed message number: %q %q", first.Get("X-Goog-Message-Number"), second.Get("X-Goog-Message-Number"))
 	}
@@ -231,7 +231,7 @@ func TestOfficialReportsGroupEventNamesAndResourceFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	watch, err := rep.Activities.Watch("all", "admin", &reports.Channel{Id: "resource-filter", Address: callback.URL, Type: "web_hook"}).GroupIdFilter(first.Id).Do()
+	watch, err := rep.Activities.Watch("all", "admin", &reports.Channel{Id: "resource-filter", Address: callback.URL, Type: "web_hook"}).Filters("GROUP_EMAIL==floci-gcp-first-new@example.test").Do()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,13 +243,13 @@ func TestOfficialReportsGroupEventNamesAndResourceFilters(t *testing.T) {
 	if _, err := dir.Groups.Patch(first.Id, &directory.Group{Name: "floci-gcp-first-renamed", Description: "changed", Email: "floci-gcp-first-new@example.test"}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
-		if got := nextNotice(t, notices, "exists"); got.Get("X-Goog-Channel-ID") != watch.Id {
+	for _, event := range []string{"CHANGE_GROUP_EMAIL", "CHANGE_GROUP_NAME", "CHANGE_GROUP_DESCRIPTION"} {
+		if got := nextNotice(t, notices, event); got.Get("X-Goog-Channel-ID") != watch.Id {
 			t.Fatalf("wrong channel: %#v", got)
 		}
 	}
 	for _, name := range []string{"CHANGE_GROUP_NAME", "CHANGE_GROUP_EMAIL", "CHANGE_GROUP_DESCRIPTION"} {
-		items, err := rep.Activities.List("all", "admin").EventName(name).Filters("RESOURCE_ID==" + first.Id).Do()
+		items, err := rep.Activities.List("all", "admin").EventName(name).Filters("GROUP_EMAIL==floci-gcp-first-new@example.test").Do()
 		if err != nil || len(items.Items) != 1 || items.Items[0].Events[0].Name != name {
 			t.Fatalf("%s activity = %#v, %v", name, items, err)
 		}
@@ -257,7 +257,7 @@ func TestOfficialReportsGroupEventNamesAndResourceFilters(t *testing.T) {
 			t.Fatalf("%s live-observed shape = %#v", name, items.Items[0])
 		}
 	}
-	items, err := rep.Activities.List("all", "admin").GroupIdFilter(second.Id).EventName("CHANGE_GROUP_NAME").Do()
+	items, err := rep.Activities.List("all", "admin").Filters("GROUP_EMAIL==" + second.Email).EventName("CHANGE_GROUP_NAME").Do()
 	if err != nil || len(items.Items) != 1 {
 		t.Fatalf("second group filter = %#v, %v", items, err)
 	}
@@ -303,7 +303,7 @@ func TestOfficialReportsMemberSettingsAndUserLifecycle(t *testing.T) {
 	if _, err := settings.Groups.Patch(group.Email, &groupssettings.Groups{EnableCollaborativeInbox: "true"}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	user, err := dir.Users.Insert(&directory.User{PrimaryEmail: "lifecycle@example.test", Name: &directory.UserName{GivenName: "Life", FamilyName: "Cycle"}}).Do()
+	user, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: "lifecycle@example.test", Name: &directory.UserName{GivenName: "Life", FamilyName: "Cycle"}}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,6 +338,21 @@ func TestOfficialReportsRejectsUnsupportedWatchFiltersAndHTTPDestinations(t *tes
 		t.Fatal(err)
 	}
 	channel := &reports.Channel{Id: "invalid-filter", Address: "http://127.0.0.1:12345/hook", Type: "web_hook"}
+	if _, err := rep.Activities.Watch("all", "admin", channel).GroupIdFilter("id:group").Do(); err == nil {
+		t.Fatal("actor-membership group filter was treated as target-resource filtering")
+	} else {
+		wantErrorCode(t, err, 501)
+	}
+	if _, err := rep.Activities.Watch("all", "admin", channel).Filters("RESOURCE_ID==group").Do(); err == nil {
+		t.Fatal("unmodeled RESOURCE_ID filter was accepted")
+	} else {
+		wantErrorCode(t, err, 501)
+	}
+	if _, err := rep.Activities.List("all", "admin").StartTime(time.Now().Add(time.Hour).UTC().Format(time.RFC3339)).Do(); err == nil {
+		t.Fatal("future startTime was accepted")
+	} else {
+		wantErrorCode(t, err, 400)
+	}
 	if _, err := rep.Activities.Watch("all", "admin", channel).StartTime(time.Now().UTC().Format(time.RFC3339)).Do(); err == nil {
 		t.Fatal("unsupported watch filter was accepted")
 	} else if apiErr, ok := err.(*googleapi.Error); !ok || apiErr.Code != http.StatusNotImplemented {

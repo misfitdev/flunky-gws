@@ -1,0 +1,186 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/misfitdev/floci-gws/internal/server"
+	directory "google.golang.org/api/admin/directory/v1"
+	reports "google.golang.org/api/admin/reports/v1"
+	"google.golang.org/api/option"
+	"google.golang.org/api/sheets/v4"
+)
+
+func TestOfficialReportsImportedMemoryWatchDelivers(t *testing.T) {
+	handler, err := server.HandlerForOrganization("example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	callback, notices := noticeServer(t)
+	defer callback.Close()
+	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication()}
+	rep, err := reports.NewService(context.Background(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel, err := rep.Activities.Watch("all", "admin", &reports.Channel{Id: "imported-memory", Type: "web_hook", Address: callback.URL}).EventName("CREATE_GROUP").Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextNotice(t, notices, "sync")
+	response, err := http.Get(srv.URL + "/_floci/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("export: %s %v", response.Status, err)
+	}
+	response, err = http.Post(srv.URL+"/_floci/state?reset=true", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("import: %s", response.Status)
+	}
+	dir, err := directory.NewService(context.Background(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.Groups.Insert(&directory.Group{Email: "imported@example.test", Name: "Imported"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextNotice(t, notices, "CREATE_GROUP"); got.Get("X-Goog-Message-Number") != "2" {
+		t.Fatalf("import lost channel sequence: %v", got)
+	}
+	if err := rep.Channels.Stop(channel).Do(); err != nil {
+		t.Fatal(err)
+	}
+	noNotice(t, notices)
+}
+
+func TestPersistentRejectsCorruptImportsWithoutChangingState(t *testing.T) {
+	srv, closeServer := openPersistentTestServer(t, filepath.Join(t.TempDir(), "state.db"), "example.test")
+	defer closeServer()
+	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication()}
+	dir, _ := directory.NewService(context.Background(), opts...)
+	api, _ := sheets.NewService(context.Background(), opts...)
+	group, err := dir.Groups.Insert(&directory.Group{Email: "retained@example.test", Name: "Retained"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sheet, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.Get(srv.URL + "/_floci/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(map[string]any)
+	}{
+		{"counter rollback", func(s map[string]any) { s["next"] = 0 }},
+		{"missing index", func(s map[string]any) { s["emails"] = map[string]any{} }},
+		{"nil record", func(s map[string]any) { s["groups"].(map[string]any)[group.Id] = nil }},
+		{"duplicate audit identity", func(s map[string]any) {
+			activities := s["activities"].([]any)
+			s["activities"] = append(activities, activities[0])
+		}},
+		{"missing spreadsheet tabs", func(s map[string]any) {
+			s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)["tabs"] = []any{}
+		}},
+		{"unknown nested spreadsheet field", func(s map[string]any) {
+			tab := s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)["tabs"].([]any)[0].(map[string]any)
+			tab["unknown"] = true
+		}},
+		{"invalid cell", func(s map[string]any) {
+			tab := s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)["tabs"].([]any)[0].(map[string]any)
+			tab["grid"] = []any{[]any{map[string]any{"bad": "cell"}}}
+		}},
+		{"invalid grid size", func(s map[string]any) {
+			tab := s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)["tabs"].([]any)[0].(map[string]any)
+			tab["rowCount"] = 0
+		}},
+		{"invalid watch", func(s map[string]any) {
+			s["watches"] = map[string]any{"bad": map[string]any{"channel": map[string]any{"id": "bad", "address": "file:///tmp/not-a-callback"}, "kind": "reports"}}
+		}},
+		{"unknown field", func(s map[string]any) { s["unknown"] = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var data map[string]any
+			if err := json.Unmarshal(fixture, &data); err != nil {
+				t.Fatal(err)
+			}
+			test.change(data)
+			raw, err := json.Marshal(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, _ := http.NewRequest(http.MethodPost, srv.URL+"/_floci/state?reset=true", bytes.NewReader(raw))
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != 400 {
+				t.Fatalf("corrupt import status=%d", response.StatusCode)
+			}
+			read, err := dir.Groups.Get(group.Id).Do()
+			if err != nil || read.Name != "Retained" {
+				t.Fatalf("corrupt import changed existing state: %#v %v", read, err)
+			}
+		})
+	}
+	request, _ := http.NewRequest(http.MethodPost, srv.URL+"/_floci/state?reset=true", bytes.NewReader(append(fixture, []byte(" {}")...)))
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != 400 {
+		t.Fatalf("trailing JSON status=%d", response.StatusCode)
+	}
+}
+
+func TestPersistentEmptyOrganizationalUnitReadDoesNotPreventSeed(t *testing.T) {
+	srv, closeServer := openPersistentTestServer(t, filepath.Join(t.TempDir(), "empty.db"), "example.test")
+	defer closeServer()
+	dir, _ := directory.NewService(context.Background(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if _, err := dir.Orgunits.List("my_customer").Do(); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.Get(srv.URL + "/_floci/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err = http.Post(srv.URL+"/_floci/state", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != 200 {
+		t.Fatalf("read-only empty list prevented seeding: %d", response.StatusCode)
+	}
+}

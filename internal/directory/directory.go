@@ -1,6 +1,7 @@
 package directory
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -19,14 +20,17 @@ import (
 type object = map[string]any
 
 type record struct {
-	data     object
-	domain   string
-	customer string
-	aliases  []string
-	deleted  bool
-	members  map[string]*record
-	photo    object
-	settings object
+	data      object
+	domain    string
+	customer  string
+	aliases   []string
+	deleted   bool
+	members   map[string]*record
+	photo     object
+	settings  object
+	labels    map[string]string
+	createdAt string
+	updatedAt string
 }
 
 type ref struct{ kind, id string }
@@ -34,6 +38,16 @@ type ref struct{ kind, id string }
 // Directory uses one lock domain for resource and identity invariants.
 type Directory struct {
 	mu             sync.RWMutex
+	requestMu      sync.Mutex
+	db             *sql.DB
+	pending        []pendingNotice
+	resetOutbox    bool
+	deliveryStop   chan struct{}
+	deliveryDone   chan struct{}
+	processLock    io.Closer
+	storageErr     error
+	closeOnce      sync.Once
+	closeErr       error
 	next           uint64
 	primary        string
 	configured     string
@@ -46,6 +60,7 @@ type Directory struct {
 	transfers      map[string]object
 	driveFiles     map[string]object
 	calendarEvents map[string]object
+	spreadsheets   map[string]*spreadsheetRecord
 	watches        map[string]*watchRegistration
 	deliveryClient *http.Client
 }
@@ -54,8 +69,9 @@ func New() *Directory {
 	return &Directory{
 		groups: make(map[string]*record), users: make(map[string]*record),
 		emails: make(map[string]ref), orgUnits: make(map[string]map[string]*record),
-		watches: make(map[string]*watchRegistration), deliveryClient: &http.Client{Timeout: 2 * time.Second},
+		watches: make(map[string]*watchRegistration), deliveryClient: &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
 		transfers: make(map[string]object), driveFiles: make(map[string]object), calendarEvents: make(map[string]object),
+		spreadsheets: make(map[string]*spreadsheetRecord),
 	}
 }
 
@@ -189,7 +205,7 @@ func (d *Directory) lookup(kind, key string) (*record, error) {
 			return r, nil
 		}
 	}
-	return nil, missing(kind + " not found")
+	return nil, missing("Resource Not Found: " + kind + "Key")
 }
 
 func (d *Directory) reserve(address string, owner ref) error {
@@ -225,10 +241,14 @@ func (d *Directory) tenant(q url.Values, kind string) (string, error) {
 
 func page(items []object, q url.Values, defaultLimit int) ([]object, string, error) {
 	limit := defaultLimit
+	maximum := 200
+	if defaultLimit == 100 {
+		maximum = 500
+	}
 	if raw := q.Get("maxResults"); raw != "" {
 		var err error
 		limit, err = strconv.Atoi(raw)
-		if err != nil || limit < 1 || limit > 500 {
+		if err != nil || limit < 1 || limit > maximum {
 			return nil, "", bad("invalid maxResults")
 		}
 	}

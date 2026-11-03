@@ -22,12 +22,12 @@ func (d *Directory) orgUnitsRoute(r *http.Request, path []string) (any, int, err
 	if d.configured != "" && customerID != customer(d.configured) {
 		return nil, 0, bad("unknown customer")
 	}
-	if d.orgUnits[customerID] == nil {
-		d.orgUnits[customerID] = make(map[string]*record)
-	}
 	if len(path) == 2 || len(path) == 3 && path[2] == "" {
 		switch r.Method {
 		case http.MethodPost:
+			if d.orgUnits[customerID] == nil {
+				d.orgUnits[customerID] = make(map[string]*record)
+			}
 			return d.insertOrgUnit(r, customerID)
 		case http.MethodGet:
 			return d.listOrgUnits(r, customerID)

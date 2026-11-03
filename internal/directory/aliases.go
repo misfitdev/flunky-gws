@@ -6,6 +6,9 @@ import (
 )
 
 func (d *Directory) aliasesRoute(r *http.Request, kind string, owner *record, path []string) (any, int, error) {
+	if kind == "user" && owner.data["isGuestUser"] == true {
+		return nil, 0, bad("aliases are not supported for guest users")
+	}
 	if len(path) == 0 {
 		switch r.Method {
 		case http.MethodGet:
@@ -34,7 +37,7 @@ func (d *Directory) aliasesRoute(r *http.Request, kind string, owner *record, pa
 			owner.data["aliases"] = slices.Clone(owner.aliases)
 			owner.data["etag"] = etag(str(owner.data, "id"), d.idRevision())
 			if kind == "user" {
-				d.recordActivityLocked("ADD_NICKNAME", "USER", owner.domain, str(owner.data, "id"), str(owner.data, "id"), "", "add")
+				d.recordActivityLocked("ADD_NICKNAME", "USER", owner.domain, str(owner.data, "id"), str(owner.data, "id"), "", "add", aliasObject(owner, address))
 			}
 			return aliasObject(owner, address), 200, nil
 		}
@@ -53,7 +56,7 @@ func (d *Directory) aliasesRoute(r *http.Request, kind string, owner *record, pa
 		owner.data["etag"] = etag(str(owner.data, "id"), d.idRevision())
 		delete(d.emails, address)
 		if kind == "user" {
-			d.recordActivityLocked("REMOVE_NICKNAME", "USER", owner.domain, str(owner.data, "id"), str(owner.data, "id"), "", "delete")
+			d.recordActivityLocked("REMOVE_NICKNAME", "USER", owner.domain, str(owner.data, "id"), str(owner.data, "id"), "", "delete", aliasObject(owner, address))
 		}
 		return nil, 204, nil
 	}

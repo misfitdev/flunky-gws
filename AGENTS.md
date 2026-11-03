@@ -5,6 +5,7 @@ This file adapts the operating rules in floci-gcp's `AGENTS.md` for this Go repo
 ## First principles
 
 1. Preserve the published Google Workspace API version and wire behavior for each supported method.
+   This repository owns all acceptance/merge/release validation. Downstream applications may depend on this emulator; its validation must not depend on their source, images, workflows or test outcomes.
 2. Validate application-facing paths with Google's official Go API clients, not only hand-written HTTP.
 3. Keep changes small, testable, and consistent with the established repository code once it exists.
 4. Make unsupported behavior explicit. Never claim full API compatibility from a partial implementation.
@@ -39,7 +40,7 @@ Do not transfer assumptions among Directory, Admin Reports, Gmail, Drive, Calend
 
 - Keep floci-gws and floci-gcp as separate containers and data stores. Connect them with a user-defined Docker network for joint tests.
 - Support both standalone floci-gws operation and opt-in integration beside floci-gcp. Neither startup nor Workspace requests may depend on floci-gcp in standalone mode; exercise the same Workspace workflow in both modes.
-- Complete the standalone Workspace workflow as milestone 1 before treating the integrated floci-gcp workflow as milestone 2. Keep persistence and broader service coverage in later phases.
+- Complete the standalone Workspace workflow as milestone 1, then full application workflows and persistence as milestone 2 before treating the integrated floci-gcp workflow as milestone 3. Broader service coverage follows concrete consumer demand.
 - Configure Workspace clients' endpoints explicitly; there is no general Workspace `*_EMULATOR_HOST` contract.
 - Do not assume a GCP project ID is a Workspace customer or that floci-gcp IAM grants Workspace permissions.
 - Real Admin API calls require OAuth scopes; an API key is not a substitute. Make token bypass explicit for local tests and keep its endpoint off public interfaces. Do not describe the emulator's bypass as production authentication.

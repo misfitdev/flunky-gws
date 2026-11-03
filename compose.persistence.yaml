@@ -1,0 +1,10 @@
+services:
+  floci-gws:
+    environment:
+      FLOCI_GWS_STORAGE_MODE: sqlite
+      FLOCI_GWS_DB_PATH: /state/workspace.db
+    volumes:
+      - workspace-state:/state
+
+volumes:
+  workspace-state:

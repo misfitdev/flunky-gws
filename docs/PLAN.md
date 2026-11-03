@@ -2,7 +2,7 @@
 
 ## Goal and current state
 
-Build a Go server that implements selected Google Workspace REST APIs closely enough for unmodified application code using Google's official Go API clients to run in local tests. Package it as a container that can share a Docker network with floci-gcp. The standalone server and Directory, Groups Settings, Reports, and Data Transfer slices exist; their current limits are in the linked support matrices. Remaining phases are tracked in Beads under the `floci-gws-zef` epic.
+Build a Go server that implements selected Google Workspace REST APIs closely enough for unmodified application code using Google's official Go API clients to run in local tests. Package it as a container that can share a Docker network with floci-gcp. The standalone server and Directory, Groups Settings, Reports, and Data Transfer slices exist; their current limits are in the linked support matrices.
 
 The target is one configured Workspace organization. The standalone runtime requires `FLOCI_GWS_DOMAIN` and accepts Directory users and groups only in that primary domain. `my_customer` resolves to its synthetic customer ID before any resource exists; requests targeting a different customer or domain are rejected. External group members and guest email addresses can still use other domains. Secondary domains within one Workspace organization are not modeled yet. Isolated package tests can construct an unconfigured store to exercise protocol edge cases; the container always uses the configured boundary.
 
@@ -22,9 +22,10 @@ The target is one configured Workspace organization. The standalone runtime requ
 | Milestone | Mode | Containers | Credential path | Required proof |
 |---|---|---|---|---|
 | 1 | Standalone | floci-gws only | Explicit local test mode accepts absent or synthetic bearer tokens | Official Workspace Go clients complete group, account, transfer, and notice workflows without floci-gcp. |
-| 2 | With floci-gcp | floci-gws and floci-gcp, plus a disposable simulated app runner | App obtains an OAuth-shaped bearer from floci-gcp `/token` and sends it to floci-gws | The same Workspace workflow and a GCP SDK request succeed; token exchange and bearer propagation are observed. |
+| 2 | Persistent Workspace workflows | floci-gws and its repository-owned SDK runner | Explicit emulator endpoints and local test credentials | Official clients verify the supported APIs, state invariants, restart readback and notification replay independently of downstream applications. |
+| 3 | With floci-gcp | floci-gws and floci-gcp, plus a disposable simulated app runner | App obtains an OAuth-shaped bearer from floci-gcp `/token` and sends it to floci-gws | The milestone 2 workflows and a GCP SDK request succeed; token exchange and bearer propagation are observed. |
 
-Milestone 2 starts after milestone 1 is complete. The first milestone uses in-memory state; a local SQLite database and seed data follow both milestones as a separate phase. The floci-gws server uses the same Workspace state and API behavior in both modes. It never calls floci-gcp to serve a Workspace request. The with-floci-gcp mode tests an application integration, not Workspace authorization: floci-gcp's current token is an opaque stub. A future mode that validates scopes and delegated identity needs its own explicit contract.
+Milestone 2 extends the API surface required by actual consumer workflows and adds persistent, seedable state. It starts after standalone milestone 1 and must pass before milestone 3. The floci-gws server uses the same Workspace state and API behavior in all modes. It never calls floci-gcp to serve a Workspace request. The with-floci-gcp mode tests an application integration, not Workspace authorization: floci-gcp's current token is an opaque stub. A future mode that validates scopes and delegated identity needs its own explicit contract.
 
 ## Initial service scope
 
@@ -92,7 +93,7 @@ Use explicit configuration under `FLOCI_GWS_*`: bind address, port, optional see
 ## Container and floci-gcp integration
 
 1. Build a multi-stage image with a pinned Go builder and a digest-pinned distroless final image. Use a static Go binary (`CGO_ENABLED=0`) and a fixed non-root UID/GID. Include trusted CA certificates for outbound HTTPS webhooks. The final image has no shell or package manager; implement the health check in the binary or through an external probe. No Docker socket is needed.
-2. Deliver the standalone Compose configuration in milestone 1 and add an opt-in with-floci-gcp configuration in milestone 2 using a shared user-defined network. Run floci-gws with a read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, and only the writable mounts or tmpfs paths actually required. Keep the listening port unprivileged. Keep the local auth-bypass endpoint off public interfaces; if host access is needed, publish only to loopback by default. Applications in the shared network use `http://floci-gws:4590` for Workspace and `http://floci-gcp:4588` for GCP.
+2. Deliver the standalone Compose configuration in milestone 1, exercise repository-owned SDK workflows and persistence in milestone 2, and add an opt-in with-floci-gcp configuration in milestone 3 using a shared user-defined network. Run floci-gws with a read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, and only the writable mounts or tmpfs paths actually required. Keep the listening port unprivileged. Keep the local auth-bypass endpoint off public interfaces; if host access is needed, publish only to loopback by default. Applications in the shared network use `http://floci-gws:4590` for Workspace and `http://floci-gcp:4588` for GCP.
 3. Verify every official client API's endpoint override. Discovery clients can have service-specific base paths and separate upload URLs; avoid a blanket string replacement that breaks one API while fixing another.
 4. Add a disposable simulated Go application container that uses official Workspace and GCP clients on the same network. Configure a synthetic service-account credential's `token_uri` as `http://floci-gcp:4588/token`, obtain a bearer token through the normal JWT bearer exchange, and pass it to the Workspace clients with their endpoint overrides. The app also hosts a Reports watch callback, mutates a group, and checks the matching notice. Pin and verify a floci-gcp build that exposes this token endpoint. Report Workspace and GCP compatibility independently.
 5. Keep real OAuth validation and identity bridging separately scoped. The current floci-gcp `/token` endpoint accepts a nonempty assertion and does not validate its signature or claims; its token must not be treated as an authorized Workspace principal. The first app test proves credential acquisition, bearer propagation, API requests, and event delivery, not domain-wide delegation or scope enforcement. Workspace auth bypass remains confined to explicitly configured local operation.
@@ -103,7 +104,7 @@ Verify startup, health, webhook delivery, graceful shutdown, and later persisten
 
 ### 0. Go and container foundation
 
-- Create `go.mod`, HTTP server, configuration, graceful shutdown, health endpoint, Dockerfile, and standalone Compose configuration. Defer the opt-in with-floci-gcp configuration to milestone 2.
+- Create `go.mod`, HTTP server, configuration, graceful shutdown, health endpoint, Dockerfile, and standalone Compose configuration. Defer the opt-in with-floci-gcp configuration to milestone 3.
 - The distroless container starts without credentials as a fixed non-root UID, passes health checks without a shell, and shuts down cleanly under a read-only root filesystem with dropped capabilities and no privilege escalation.
 - `go test ./...`, `go vet ./...`, an image build, image inspection, and the hardened Compose smoke test pass. Verify rootless-engine startup where available. The README contains commands verified against the implementation.
 
@@ -133,21 +134,31 @@ Verify startup, health, webhook delivery, graceful shutdown, and later persisten
 - Keep Drive and Calendar fixture/readback routes narrow and explicit in the support matrix; full service APIs are future work.
 - Close milestone 1 only after a standalone container scenario uses official Workspace clients to exercise group/member roles, account lifecycle, group and user notices, and completed Drive and Calendar transfer with ownership readback. No floci-gcp process or token endpoint may be required.
 
-### 5. Joint-container workflow (milestone 2)
+### 5. Persistent Workspace workflows (milestone 2)
 
-- After milestone 1 passes, add an opt-in Compose configuration and run its proven Workspace workflow in with-floci-gcp mode using a disposable simulated Go application and official Go clients. Obtain an OAuth-shaped bearer from floci-gcp's `/token` endpoint, pass it to Workspace requests, and make a GCP SDK request. Verify group/member role changes, account offboarding, and matching group and user notices.
-- Verify the credential exchange and bearer propagation separately from authorization; record that the current floci-gcp token stub does not establish Workspace scopes or a delegated admin identity.
-- Transfer that user's modeled Drive and Calendar data to another account; read back both ownership changes after completion.
-- Verify network names, ports, endpoint overrides, startup order, and error visibility from both containers. Keep the emulators independently runnable.
+This repository owns the API, state and validation work for this milestone:
 
-### 6. Persistence and seed data
+- Add persistent and seedable state as described in phase 6. Verify clean and forced restart readback, pending-notice replay, and the hardened container's writable-volume behavior.
+- Support Cloud Identity v1 group lookup and label patch, plus the Sheets v4 spreadsheet creation, values clear/update, and chart batch-update operations required by consumer workflows. Add official-client tests and support matrices for each service; leave unsupported methods explicit.
+- Exercise Directory, Groups Settings and Reports using the official-client runner in this repository. Check rejected requests leave complete state unchanged, then verify clean/forced restart and replay. Keep the standalone smoke workflow passing.
+
+All validation commands, fixtures, SDK runners and CI gates required for acceptance live in this repository. Downstream applications depend on floci-gws; floci-gws never depends on their source, images, workflows or test results. Downstream regressions may motivate new official-client cases here, but downstream integration tests belong to their own repositories and do not gate this project's merge or release. The manual curl equivalent is documented in [E2E manual verification](E2E_MANUAL.md).
+
+### 6. Persistence and seed data (milestone 2)
 
 - Add an embedded SQLite repository using a pure-Go driver compatible with the static `CGO_ENABLED=0` binary. Keep it in the floci-gws container, not a second database service. Store the database under a mounted writable local directory owned by the fixed runtime UID; keep the rest of the container filesystem read-only. SQLite journal and shared-memory files must use that same writable directory.
 - Version the schema and apply migrations on startup. Include Directory and Settings state, modeled ownership, transfer status, activities, channels, and pending deliveries for the configured organization. Enforce relationship constraints. Commit each state mutation, matching activity, and pending-delivery record in one transaction; send callbacks only after commit. Use a busy timeout and bounded write transactions so concurrent requests have defined behavior.
 - Provide repeatable seed/reset and JSON export/import for test fixtures. Seed only an empty database unless an explicit reset is requested; do not overwrite state on restart. Keep an explicit `memory` mode for isolated tests and a configurable `sqlite` mode for persistence.
 - Test clean shutdown and forced termination, restart round trips for the configured organization, failed writes without partial state, migration from an older schema, and pending-delivery replay. Verify the hardened container can read and write the mounted volume as its non-root UID. Document persistence limits and data compatibility.
 
-### 7. Additional Workspace APIs
+### 7. Joint-container workflow (milestone 3)
+
+- After milestone 2 passes, add an opt-in Compose configuration and run its proven Workspace workflow in with-floci-gcp mode using a disposable simulated Go application and official Go clients. Obtain an OAuth-shaped bearer from floci-gcp's `/token` endpoint, pass it to Workspace requests, and make a GCP SDK request. Verify group/member role changes, account offboarding, and matching group and user notices.
+- Verify the credential exchange and bearer propagation separately from authorization; record that the current floci-gcp token stub does not establish Workspace scopes or a delegated admin identity.
+- Transfer that user's modeled Drive and Calendar data to another account; read back both ownership changes after completion.
+- Verify network names, ports, endpoint overrides, startup order, and error visibility from both containers. Keep the emulators independently runnable.
+
+### 8. Additional Workspace APIs
 
 - Prioritize APIs from concrete consumer workflows. For each, write a versioned method support matrix and official Go client tests before claiming compatibility.
 - Cover API-specific behavior such as Drive media upload, Gmail MIME/message formats, Calendar time zones and recurrence, or Sheets batch operations when that API is selected.
@@ -157,7 +168,3 @@ Verify startup, health, webhook delivery, graceful shutdown, and later persisten
 For every method, record the upstream REST reference, discovery version, generated client behavior, and tests that prove it. A local SDK test proves the emulator accepts that SDK's requests; it does not prove exact parity with live Google Workspace. If a discrepancy matters and a test tenant is available, capture a disposable live-service comparison with the same API version and permissions. State what was and was not checked.
 
 Keep floci-gcp integration at the client and container boundary for the initial release. The simulated app may request a token from floci-gcp, but floci-gws does not share its token store or infer Workspace permissions from it. A reverse proxy, token introspection bridge, or cross-emulator identity service requires a separately specified authorization contract before it can support permission tests.
-
-## Project tracking
-
-Use the project Beads database (`bd` in this checkout), synchronized to the DoltHub database `misfitdev/fgws`. The planning epic is `floci-gws-zef`; `floci-gws-zef.10` gates standalone milestone 1, and `floci-gws-zef.11` gates integrated milestone 2. Child issues track implementation phases and the documentation handoff. Beads tracks work, while this file records the architecture and acceptance contract. Update both when scope changes.

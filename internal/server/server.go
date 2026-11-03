@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/misfitdev/floci-gws/internal/directory"
+	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
 
 // Handler creates an isolated in-memory Workspace API server.
@@ -19,6 +20,14 @@ func HandlerForOrganization(domain string) (http.Handler, error) {
 	return handler(store), nil
 }
 
+func HandlerForOrganizationSQLite(domain, path string) (http.Handler, func() error, error) {
+	store, err := directory.OpenForDomain(domain, path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store.PersistedHTTP(handler(store)), store.Close, nil
+}
+
 func handler(store *directory.Directory) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -31,6 +40,12 @@ func handler(store *directory.Directory) http.Handler {
 	mux.HandleFunc("/admin/reports_v1/channels/stop", store.ServeReportsHTTP)
 	mux.HandleFunc("/admin/datatransfer/v1/", store.ServeDataTransferHTTP)
 	mux.HandleFunc("/_floci/fixtures/", store.ServeFixturesHTTP)
+	mux.HandleFunc("/_floci/state", store.ServeStateFixturesHTTP)
 	mux.HandleFunc("/groups/v1/groups/", store.ServeSettingsHTTP)
-	return mux
+	mux.HandleFunc("/v1/groups", store.ServeCloudIdentityHTTP)
+	mux.HandleFunc("/v1/groups:lookup", store.ServeCloudIdentityHTTP)
+	mux.HandleFunc("/v1/groups/", store.ServeCloudIdentityHTTP)
+	mux.HandleFunc("/v4/spreadsheets", store.ServeSheetsHTTP)
+	mux.HandleFunc("/v4/spreadsheets/", store.ServeSheetsHTTP)
+	return responsefields.Wrap(mux)
 }

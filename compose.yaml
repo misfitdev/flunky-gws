@@ -8,6 +8,8 @@ services:
       FLOCI_GWS_AUTH_MODE: local
       FLOCI_GWS_DOMAIN: example.test
       FLOCI_GWS_HTTP_CALLBACK_HOSTS: host.docker.internal,standalone-smoke
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:4590:4590"
     read_only: true

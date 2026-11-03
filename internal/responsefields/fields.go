@@ -1,0 +1,315 @@
+// Package responsefields implements Google's fields partial-response parameter
+// using response schemas extracted from official discovery documents.
+package responsefields
+
+import (
+	"bytes"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+)
+
+//go:embed contracts.json
+var rawContracts []byte
+
+type schema struct {
+	Ref    string             `json:"ref"`
+	Fields map[string]*schema `json:"fields"`
+	Items  *schema            `json:"items"`
+	Map    *schema            `json:"map"`
+}
+type route struct {
+	Method, Path, Schema string
+	pattern              *regexp.Regexp
+}
+type contracts struct {
+	Schemas map[string]*schema
+	Routes  []route
+}
+
+var loadOnce sync.Once
+var contractData contracts
+var loadErr error
+
+// KnownField reports whether a JSON field is declared by an official resource
+// schema. It also lets narrow handlers distinguish unimplemented valid fields
+// from malformed requests without inventing success for ignored input.
+func KnownField(schemaName, field string) bool {
+	loadOnce.Do(load)
+	s := resolve(contractData.Schemas[schemaName])
+	return s != nil && (s.Fields[field] != nil || s.Map != nil)
+}
+
+func load() {
+	loadErr = json.Unmarshal(rawContracts, &contractData)
+	if loadErr != nil {
+		return
+	}
+	placeholder := regexp.MustCompile(`\{[^}]+\}`)
+	for i := range contractData.Routes {
+		r := &contractData.Routes[i]
+		matches := placeholder.FindAllStringIndex(r.Path, -1)
+		var pattern strings.Builder
+		pattern.WriteByte('^')
+		at := 0
+		for _, span := range matches {
+			pattern.WriteString(regexp.QuoteMeta(r.Path[at:span[0]]))
+			name := r.Path[span[0]:span[1]]
+			if strings.Contains(name, "+") || strings.Contains(name, "orgUnitPath") {
+				pattern.WriteString(`.+`)
+			} else {
+				pattern.WriteString(`[^/]+`)
+			}
+			at = span[1]
+		}
+		pattern.WriteString(regexp.QuoteMeta(r.Path[at:]))
+		pattern.WriteByte('$')
+		r.pattern, loadErr = regexp.Compile(pattern.String())
+		if loadErr != nil {
+			return
+		}
+	}
+	sort.SliceStable(contractData.Routes, func(i, j int) bool { return len(contractData.Routes[i].Path) > len(contractData.Routes[j].Path) })
+}
+
+type selection struct {
+	leaf   bool
+	fields map[string]*selection
+}
+type parser struct {
+	text string
+	pos  int
+}
+
+func (p *parser) skip() {
+	for p.pos < len(p.text) && p.text[p.pos] == ' ' {
+		p.pos++
+	}
+}
+func (p *parser) list(nested bool) (*selection, error) {
+	result := &selection{fields: map[string]*selection{}}
+	for {
+		p.skip()
+		current := result
+		for {
+			start := p.pos
+			for p.pos < len(p.text) {
+				ch := p.text[p.pos]
+				if ch == '/' || ch == ',' || ch == '(' || ch == ')' || ch == ' ' {
+					break
+				}
+				p.pos++
+			}
+			name := p.text[start:p.pos]
+			if name == "" {
+				return nil, fmt.Errorf("invalid fields selector")
+			}
+			child := current.fields[name]
+			if child == nil {
+				child = &selection{fields: map[string]*selection{}}
+				current.fields[name] = child
+			}
+			current = child
+			p.skip()
+			if p.pos < len(p.text) && p.text[p.pos] == '/' {
+				p.pos++
+				continue
+			}
+			break
+		}
+		if p.pos < len(p.text) && p.text[p.pos] == '(' {
+			p.pos++
+			sub, err := p.list(true)
+			if err != nil {
+				return nil, err
+			}
+			merge(current, sub)
+		} else {
+			current.leaf = true
+		}
+		p.skip()
+		if p.pos == len(p.text) {
+			if nested {
+				return nil, fmt.Errorf("unclosed fields selector")
+			}
+			return result, nil
+		}
+		switch p.text[p.pos] {
+		case ',':
+			p.pos++
+		case ')':
+			if !nested {
+				return nil, fmt.Errorf("unexpected closing parenthesis")
+			}
+			p.pos++
+			return result, nil
+		default:
+			return nil, fmt.Errorf("invalid fields separator")
+		}
+	}
+}
+func merge(dst, src *selection) {
+	dst.leaf = dst.leaf || src.leaf
+	for key, value := range src.fields {
+		if existing := dst.fields[key]; existing != nil {
+			merge(existing, value)
+		} else {
+			dst.fields[key] = value
+		}
+	}
+}
+func resolve(s *schema) *schema {
+	for s != nil {
+		if s.Ref != "" {
+			s = contractData.Schemas[s.Ref]
+			continue
+		}
+		if s.Items != nil {
+			s = s.Items
+			continue
+		}
+		break
+	}
+	return s
+}
+func validate(selected *selection, s *schema) error {
+	if selected.leaf && len(selected.fields) == 0 {
+		return nil
+	}
+	s = resolve(s)
+	if s == nil {
+		return fmt.Errorf("response schema unavailable")
+	}
+	for name, child := range selected.fields {
+		if name == "*" && child.leaf {
+			continue
+		}
+		next := s.Fields[name]
+		if next == nil && s.Map != nil {
+			next = s.Map
+		}
+		if next == nil {
+			return fmt.Errorf("Invalid field selection %s", name)
+		}
+		if err := validate(child, next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func project(value any, selected *selection) any {
+	if selected.leaf {
+		return value
+	}
+	switch data := value.(type) {
+	case []any:
+		out := make([]any, len(data))
+		for i, item := range data {
+			out[i] = project(item, selected)
+		}
+		return out
+	case map[string]any:
+		out := map[string]any{}
+		if wildcard := selected.fields["*"]; wildcard != nil {
+			for name, item := range data {
+				out[name] = project(item, wildcard)
+			}
+		}
+		for name, child := range selected.fields {
+			if item, ok := data[name]; ok {
+				out[name] = project(item, child)
+			}
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func fail(w http.ResponseWriter, code int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": message, "errors": []any{map[string]any{"domain": "global", "reason": "invalidParameter", "message": message, "location": "fields", "locationType": "parameter"}}}})
+}
+
+// Wrap validates selectors before a mutation, then projects successful JSON.
+func Wrap(next http.Handler) http.Handler {
+	loadOnce.Do(load)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mask := r.URL.Query().Get("fields")
+		if mask == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if loadErr != nil {
+			fail(w, 500, "response field contracts unavailable")
+			return
+		}
+		var responseSchema *schema
+		for _, route := range contractData.Routes {
+			if route.Method == r.Method && route.pattern.MatchString(r.URL.Path) {
+				responseSchema = contractData.Schemas[route.Schema]
+				break
+			}
+		}
+		if responseSchema == nil {
+			fail(w, 501, "floci-gws: partial response schema is not implemented for this route")
+			return
+		}
+		p := parser{text: mask}
+		selected, err := p.list(false)
+		if err == nil {
+			err = validate(selected, responseSchema)
+		}
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		buffer := &responseBuffer{headers: make(http.Header)}
+		next.ServeHTTP(buffer, r)
+		body := buffer.body.Bytes()
+		if buffer.status < 400 && buffer.status != 204 {
+			var value any
+			if err := json.Unmarshal(body, &value); err == nil {
+				if projected, err := json.Marshal(project(value, selected)); err == nil {
+					body = projected
+				}
+			}
+		}
+		for key, values := range buffer.headers {
+			if key == "Content-Length" {
+				continue
+			}
+			w.Header()[key] = values
+		}
+		if buffer.status == 0 {
+			buffer.status = 200
+		}
+		w.WriteHeader(buffer.status)
+		_, _ = w.Write(body)
+	})
+}
+
+type responseBuffer struct {
+	headers http.Header
+	body    bytes.Buffer
+	status  int
+}
+
+func (b *responseBuffer) Header() http.Header { return b.headers }
+func (b *responseBuffer) WriteHeader(status int) {
+	if b.status == 0 {
+		b.status = status
+	}
+}
+func (b *responseBuffer) Write(raw []byte) (int, error) {
+	if b.status == 0 {
+		b.status = 200
+	}
+	return b.body.Write(raw)
+}

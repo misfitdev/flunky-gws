@@ -1,0 +1,26 @@
+package directory
+
+import "testing"
+
+func FuzzA1RangeParsing(f *testing.F) {
+	for _, input := range []string{"Sheet1!A1", "A1:C2", "Sheet1!A:C", "Sheet1!1:2", "'Team''s ! Data'!$B$2:C3", "Sheet1!A1:A1", "R1C1:R2C2", "Sheet1!A0", "Sheet1!ZZZZ999999999999999"} {
+		f.Add(input)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		if len(raw) > 4096 {
+			t.Skip()
+		}
+		sheet := spreadsheetRecord{tabs: []*sheetTab{{id: 0, title: "Sheet1", rows: 1000, cols: 26}, {id: 1, title: "Team's ! Data", rows: 8, cols: 4}}}
+		area, err := sheet.parseRange(raw)
+		if err != nil {
+			return
+		}
+		if area.tab == nil || area.startRow < 0 || area.startCol < 0 || area.endRow <= area.startRow || area.endCol <= area.startCol {
+			t.Fatalf("invalid successful parse: %#v", area)
+		}
+		if area.startRow < area.tab.rows && area.startCol < area.tab.cols {
+			_ = area.bounded().name()
+			_ = area.bounded().valueRange("ROWS", "UNFORMATTED_VALUE")
+		}
+	})
+}

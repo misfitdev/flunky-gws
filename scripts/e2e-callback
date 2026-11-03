@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Inspect the local E2E webhook from curl; no downstream application required."""
+import argparse
+import http.server
+import json
+import pathlib
+import threading
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--port', type=int, default=8099)
+parser.add_argument('--log', type=pathlib.Path, default=pathlib.Path('/tmp/fgws-e2e-notices.jsonl'))
+args = parser.parse_args()
+lock = threading.Lock()
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.headers.get('X-Goog-Channel-Token') != 'e2e-channel-token':
+            self.send_error(401); return
+        length = int(self.headers.get('Content-Length', '0'))
+        if length > 1 << 20:
+            self.send_error(413); return
+        body = self.rfile.read(length)
+        try:
+            item = dict(channel=self.headers.get('X-Goog-Channel-ID'), state=self.headers.get('X-Goog-Resource-State'),
+                        number=self.headers.get('X-Goog-Message-Number'), payload=json.loads(body) if body else None)
+        except ValueError:
+            self.send_error(400); return
+        with lock:
+            with args.log.open('a') as log:
+                log.write(json.dumps(item) + '\n')
+        print(json.dumps(item), flush=True)
+        self.send_response(204); self.end_headers()
+    def do_GET(self):
+        if self.path != '/events':
+            self.send_error(404); return
+        with lock:
+            items = [json.loads(line) for line in args.log.read_text().splitlines()] if args.log.exists() else []
+        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+        self.wfile.write(json.dumps(items).encode())
+    def log_message(self, *_args):
+        pass
+http.server.ThreadingHTTPServer(('0.0.0.0', args.port), Handler).serve_forever()

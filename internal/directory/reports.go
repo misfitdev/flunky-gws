@@ -1,11 +1,14 @@
 package directory
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,23 +28,27 @@ type auditRecord struct {
 type notice struct {
 	state  string
 	number uint64
+	body   object
 }
 
 type watchRegistration struct {
 	channel                                                          object
 	kind, application, userKey, eventName, event, domain, customerID string
 	resourceID, userID, groupIDFilter, filterResourceID              string
+	filterParameter                                                  string
 	queue                                                            chan notice
 	timer                                                            *time.Timer
 	active                                                           atomic.Bool
 	sequence                                                         uint64
 	expires                                                          time.Time
+	generation                                                       string
 }
 
 // recordActivityLocked is called only after a mutation commits while d.mu is
 // held. Rejected writes never reach this method. Delivery runs after the lock.
-func (d *Directory) recordActivityLocked(name, category, domain, resourceID, userID, userEvent, aliasEvent string) {
+func (d *Directory) recordActivityLocked(name, category, domain, resourceID, userID, userEvent, aliasEvent string, aliasPayload ...object) {
 	at := time.Now().UTC()
+	var activity object
 	if name != "" {
 		d.auditSeq++
 		eventType := category
@@ -61,7 +68,7 @@ func (d *Directory) recordActivityLocked(name, category, domain, resourceID, use
 		} else if category == "USER" {
 			eventType = "USER_SETTINGS"
 		}
-		activity := object{
+		activity = object{
 			"kind": "audit#activity",
 			"id": object{
 				"applicationName": "admin", "customerId": customer(domain),
@@ -85,7 +92,7 @@ func (d *Directory) recordActivityLocked(name, category, domain, resourceID, use
 			if name == "" || watch.application != "admin" || watch.eventName != "" && watch.eventName != name || watch.domain != "" && watch.domain != domain || watch.customerID != "" && watch.customerID != "my_customer" && watch.customerID != customer(domain) || watch.userKey != "all" && watch.userKey != "" {
 				continue
 			}
-			if watch.groupIDFilter != "" && watch.groupIDFilter != resourceID || watch.filterResourceID != "" && watch.filterResourceID != resourceID {
+			if watch.filterParameter != "" && !matchesActivityParameter(activity, watch.filterParameter, watch.filterResourceID) {
 				continue
 			}
 		case "users":
@@ -99,47 +106,107 @@ func (d *Directory) recordActivityLocked(name, category, domain, resourceID, use
 		default:
 			continue
 		}
-		d.queueNoticeLocked(watch, "exists")
+		state := name
+		var payload object
+		switch watch.kind {
+		case "reports":
+			payload = clone(activity)
+			payload["kind"] = "admin#reports#activity"
+		case "users":
+			state = userEvent
+			if user := d.users[userID]; user != nil {
+				payload = object{"kind": "admin#directory#user", "id": userID, "primaryEmail": str(user.data, "primaryEmail"), "etag": "\"notification-" + strconv.FormatUint(d.next, 10) + "\""}
+			}
+		case "aliases":
+			state = aliasEvent
+			if len(aliasPayload) > 0 {
+				payload = clone(aliasPayload[0])
+			}
+		}
+		d.queuePayloadLocked(watch, state, payload)
 	}
 }
 
 func (d *Directory) queueNoticeLocked(watch *watchRegistration, state string) {
+	d.queuePayloadLocked(watch, state, nil)
+}
+
+func (d *Directory) queuePayloadLocked(watch *watchRegistration, state string, body object) {
 	watch.sequence++
+	if watch.channel["payload"] != true {
+		body = nil
+	}
+	if d.db != nil {
+		d.pending = append(d.pending, pendingNotice{ChannelID: str(watch.channel, "id"), State: state, Number: watch.sequence, Generation: watch.generation, Body: body})
+		return
+	}
 	select {
-	case watch.queue <- notice{state: state, number: watch.sequence}:
+	case watch.queue <- notice{state: state, number: watch.sequence, body: body}:
 	default:
 		// The bounded in-memory queue cannot backpressure an API mutation.
 		// Queue saturation is a documented emulator limit.
 	}
 }
 
+type deliveryOutcome int
+
+const (
+	deliveryComplete deliveryOutcome = iota
+	deliveryRetry
+)
+
+func (d *Directory) sendNotice(channel object, expires time.Time, item notice) deliveryOutcome {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var payload []byte
+	if item.body != nil {
+		var err error
+		payload, err = json.Marshal(item.body)
+		if err != nil {
+			return deliveryComplete
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, str(channel, "address"), bytes.NewReader(payload))
+	if err != nil {
+		return deliveryComplete
+	}
+	req.Header.Set("User-Agent", "APIs-Google")
+	if len(payload) > 0 {
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	}
+	req.Header.Set("X-Goog-Channel-ID", str(channel, "id"))
+	req.Header.Set("X-Goog-Resource-ID", str(channel, "resourceId"))
+	req.Header.Set("X-Goog-Resource-URI", str(channel, "resourceUri"))
+	req.Header.Set("X-Goog-Resource-State", item.state)
+	req.Header.Set("X-Goog-Message-Number", strconv.FormatUint(item.number, 10))
+	req.Header.Set("X-Goog-Channel-Expiration", expires.UTC().Format(http.TimeFormat))
+	if token := str(channel, "token"); token != "" {
+		req.Header.Set("X-Goog-Channel-Token", token)
+	}
+	resp, err := d.deliveryClient.Do(req)
+	if err != nil {
+		return deliveryRetry
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case 500, 502, 503, 504:
+		return deliveryRetry
+	default:
+		if resp.StatusCode != 200 && resp.StatusCode != 201 && resp.StatusCode != 202 && resp.StatusCode != 204 && resp.StatusCode != 102 {
+			slog.Warn("webhook permanently rejected", "channel_id", str(channel, "id"), "status", resp.StatusCode)
+		}
+		return deliveryComplete
+	}
+}
+
 func (d *Directory) runWatch(watch *watchRegistration) {
 	for item := range watch.queue {
-		if !watch.active.Load() {
-			continue
-		}
 		for attempt := 0; attempt < 3 && watch.active.Load(); attempt++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, str(watch.channel, "address"), nil)
-			if err != nil {
-				cancel()
+			if !watch.expires.After(time.Now()) {
 				break
 			}
-			req.Header.Set("X-Goog-Channel-ID", str(watch.channel, "id"))
-			req.Header.Set("X-Goog-Resource-ID", str(watch.channel, "resourceId"))
-			req.Header.Set("X-Goog-Resource-URI", str(watch.channel, "resourceUri"))
-			req.Header.Set("X-Goog-Resource-State", item.state)
-			req.Header.Set("X-Goog-Message-Number", strconv.FormatUint(item.number, 10))
-			if token := str(watch.channel, "token"); token != "" {
-				req.Header.Set("X-Goog-Channel-Token", token)
-			}
-			resp, err := d.deliveryClient.Do(req)
-			if err == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-				resp.Body.Close()
-			}
-			cancel()
-			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if d.sendNotice(watch.channel, watch.expires, item) == deliveryComplete {
 				break
 			}
 			if attempt < 2 {
@@ -159,9 +226,19 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 			return nil, 0, err
 		}
 	}
-	filterResourceID, err := resourceFilter(q.Get("filters"))
+	filterParameter, filterResourceID, err := resourceFilter(q.Get("filters"))
 	if err != nil {
 		return nil, 0, err
+	}
+	if kind == "users" {
+		for _, key := range []string{"query", "maxResults", "orderBy", "pageToken", "sortOrder", "showDeleted", "viewType"} {
+			if q.Get(key) != "" {
+				return nil, 0, unsupported("Directory watch " + key + " filtering is not implemented")
+			}
+		}
+		if d.configured != "" && (q.Get("domain") != "" && q.Get("domain") != d.configured || q.Get("customer") != "" && q.Get("customer") != "my_customer" && q.Get("customer") != customer(d.configured)) {
+			return nil, 0, bad("watch is outside configured organization")
+		}
 	}
 	body, err := decode(r)
 	if err != nil {
@@ -169,8 +246,11 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 	}
 	id, address := str(body, "id"), str(body, "address")
 	target, err := url.Parse(address)
-	if id == "" || err != nil || !allowedCallback(target) || str(body, "type") != "web_hook" {
+	if id == "" || len(id) > 64 || len(str(body, "token")) > 256 || err != nil || !allowedCallback(target) || str(body, "type") != "web_hook" {
 		return nil, 0, bad("invalid channel")
+	}
+	if existing := d.watches[id]; existing != nil && !existing.expires.After(time.Now()) {
+		d.stopWatchLocked(existing)
 	}
 	if d.watches[id] != nil {
 		return nil, 0, conflict("channel already exists")
@@ -194,10 +274,24 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 	}
 	resourceKey := kind + ":" + application + ":" + userKey + ":" + userID
 	digest := sha256.Sum256([]byte(resourceKey))
+	resourceURL := *r.URL
+	resourceURL.Path = strings.TrimSuffix(resourceURL.Path, "/watch")
+	resourceURL.Host = r.Host
+	resourceURL.Scheme = "http"
+	if r.TLS != nil {
+		resourceURL.Scheme = "https"
+	}
 	channel := object{
 		"kind": "api#channel", "id": id, "type": "web_hook", "address": address,
 		"resourceId":  hex.EncodeToString(digest[:16]),
-		"resourceUri": r.URL.String(), "expiration": strconv.FormatInt(expiry.UnixMilli(), 10),
+		"resourceUri": resourceURL.String(), "expiration": strconv.FormatInt(expiry.UnixMilli(), 10),
+	}
+	if raw, ok := body["payload"]; ok {
+		payload, valid := raw.(bool)
+		if !valid {
+			return nil, 0, bad("invalid channel payload flag")
+		}
+		channel["payload"] = payload
 	}
 	if token := str(body, "token"); token != "" {
 		channel["token"] = token
@@ -207,20 +301,31 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 		userID: userID, eventName: q.Get("eventName"), event: q.Get("event"), customerID: q.Get("customerId"),
 		domain: q.Get("domain"), resourceID: str(channel, "resourceId"),
 		groupIDFilter: q.Get("groupIdFilter"), filterResourceID: filterResourceID,
-		queue: make(chan notice, 256), expires: expiry,
+		filterParameter: filterParameter,
+		queue:           make(chan notice, 256), expires: expiry,
+		generation: d.id(),
 	}
 	watch.active.Store(true)
 	d.watches[id] = watch
-	go d.runWatch(watch)
+	if d.db == nil {
+		d.startMemoryWatchLocked(watch)
+	}
 	d.queueNoticeLocked(watch, "sync")
-	watch.timer = time.AfterFunc(time.Until(expiry), func() {
+	return clone(channel), 200, nil
+}
+
+func (d *Directory) startMemoryWatchLocked(watch *watchRegistration) {
+	if watch.queue == nil {
+		watch.queue = make(chan notice, 256)
+	}
+	go d.runWatch(watch)
+	watch.timer = time.AfterFunc(time.Until(watch.expires), func() {
 		d.mu.Lock()
-		if d.watches[id] == watch {
+		defer d.mu.Unlock()
+		if d.watches[str(watch.channel, "id")] == watch {
 			d.stopWatchLocked(watch)
 		}
-		d.mu.Unlock()
 	})
-	return clone(channel), 200, nil
 }
 
 func allowedCallback(target *url.URL) bool {
@@ -254,7 +359,9 @@ func (d *Directory) stopWatchLocked(watch *watchRegistration) {
 		watch.timer.Stop()
 	}
 	delete(d.watches, str(watch.channel, "id"))
-	close(watch.queue)
+	if watch.queue != nil {
+		close(watch.queue)
+	}
 }
 
 func (d *Directory) stopChannel(r *http.Request, service string) (any, int, error) {
@@ -330,7 +437,7 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 	if userKey != "all" {
 		return nil, 0, &apiError{status: 501, reason: "notImplemented", text: "actor filtering is not modeled"}
 	}
-	filterResourceID, err := resourceFilter(q.Get("filters"))
+	filterParameter, filterResourceID, err := resourceFilter(q.Get("filters"))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -350,6 +457,9 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 			return nil, 0, bad("invalid activity time")
 		}
 		*item.target = parsed
+	}
+	if !start.IsZero() && (start.After(time.Now()) || !end.IsZero() && !start.Before(end)) {
+		return nil, 0, bad("startTime must precede endTime and the current time")
 	}
 	limit := 1000
 	if raw := q.Get("maxResults"); raw != "" {
@@ -379,7 +489,7 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		if event := q.Get("eventName"); event != "" && event != activity.name {
 			continue
 		}
-		if groupID := q.Get("groupIdFilter"); groupID != "" && groupID != activity.resourceID || filterResourceID != "" && filterResourceID != activity.resourceID {
+		if filterParameter != "" && !matchesActivityParameter(activity.data, filterParameter, filterResourceID) {
 			continue
 		}
 		if !start.IsZero() && activity.at.Before(start) || !end.IsZero() && activity.at.After(end) {
@@ -399,7 +509,7 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 }
 
 func unsupportedReportsFilter(q url.Values, watch bool) error {
-	keys := []string{"orgUnitID", "actorIpAddress", "applicationInfoFilter", "networkInfoFilter", "resourceDetailsFilter", "statusFilter"}
+	keys := []string{"groupIdFilter", "orgUnitID", "actorIpAddress", "applicationInfoFilter", "networkInfoFilter", "resourceDetailsFilter", "statusFilter"}
 	if watch {
 		keys = append(keys, "startTime", "endTime", "maxResults", "pageToken")
 	}
@@ -411,13 +521,40 @@ func unsupportedReportsFilter(q url.Values, watch bool) error {
 	return nil
 }
 
-func resourceFilter(filter string) (string, error) {
+func resourceFilter(filter string) (string, string, error) {
 	if filter == "" {
-		return "", nil
+		return "", "", nil
 	}
 	key, value, ok := strings.Cut(filter, "==")
-	if !ok || strings.TrimSpace(key) != "RESOURCE_ID" || strings.TrimSpace(value) == "" {
-		return "", &apiError{status: 501, reason: "notImplemented", text: "only RESOURCE_ID report filters are modeled"}
+	key = strings.TrimSpace(key)
+	if !ok || (key != "GROUP_EMAIL" && key != "NEW_VALUE") || strings.TrimSpace(value) == "" || strings.Contains(value, ",") {
+		return "", "", unsupported("only single GROUP_EMAIL or NEW_VALUE equality filters are implemented")
 	}
-	return strings.Trim(strings.TrimSpace(value), "\""), nil
+	return key, strings.Trim(strings.TrimSpace(value), "\""), nil
+}
+
+func reportObjects(raw any) []object {
+	if objects, ok := raw.([]object); ok {
+		return objects
+	}
+	var result []object
+	if values, ok := raw.([]any); ok {
+		for _, value := range values {
+			if value, ok := value.(map[string]any); ok {
+				result = append(result, value)
+			}
+		}
+	}
+	return result
+}
+
+func matchesActivityParameter(activity object, name, value string) bool {
+	for _, event := range reportObjects(activity["events"]) {
+		for _, parameter := range reportObjects(event["parameters"]) {
+			if str(parameter, "name") == name && str(parameter, "value") == value {
+				return true
+			}
+		}
+	}
+	return false
 }

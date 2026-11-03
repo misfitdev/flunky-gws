@@ -2,9 +2,11 @@ package directory
 
 import (
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 func (d *Directory) groupsRoute(r *http.Request, path []string) (any, int, error) {
@@ -29,7 +31,7 @@ func (d *Directory) groupsRoute(r *http.Request, path []string) (any, int, error
 		if len(path) == 1 {
 			switch r.Method {
 			case http.MethodGet:
-				return clone(group.data), 200, nil
+				return groupView(group), 200, nil
 			case http.MethodPatch, http.MethodPut:
 				return d.changeGroup(r, group)
 			case http.MethodDelete:
@@ -65,10 +67,10 @@ func (d *Directory) insertGroup(r *http.Request) (any, int, error) {
 		return nil, 0, bad("group is outside configured organization")
 	}
 	if str(body, "name") == "" {
-		return nil, 0, bad("name is required")
+		return nil, 0, bad("Invalid Input: groupName")
 	}
 	if _, exists := d.emails[address]; exists {
-		return nil, 0, conflict("email already exists")
+		return nil, 0, conflict("Entity already exists.")
 	}
 	id := d.id()
 	data := object{
@@ -82,14 +84,15 @@ func (d *Directory) insertGroup(r *http.Request) (any, int, error) {
 	if external, ok := body["externalIds"].([]any); ok {
 		data["externalIds"] = external
 	}
-	group := &record{data: data, domain: domain, customer: customer(domain), members: make(map[string]*record), settings: newGroupSettings()}
+	createdAt := now()
+	group := &record{data: data, domain: domain, customer: customer(domain), members: make(map[string]*record), settings: newGroupSettings(), labels: map[string]string{discussionLabel: ""}, createdAt: createdAt, updatedAt: createdAt}
 	d.groups[id] = group
 	d.emails[address] = ref{"group", id}
 	if d.primary == "" {
 		d.primary = domain
 	}
 	d.recordActivityLocked("CREATE_GROUP", "GROUP", domain, id, "", "", "")
-	return clone(data), 200, nil
+	return groupView(group), 200, nil
 }
 
 func (d *Directory) changeGroup(r *http.Request, group *record) (any, int, error) {
@@ -97,21 +100,25 @@ func (d *Directory) changeGroup(r *http.Request, group *record) (any, int, error
 	if err != nil {
 		return nil, 0, err
 	}
+	// The live Directory PATCH endpoint coerces a numeric description to a
+	// string and ignores an incorrectly shaped externalIds value.
+	if number, ok := body["description"].(float64); ok {
+		body["description"] = strconv.FormatFloat(number, 'f', -1, 64)
+	}
 	for _, key := range []string{"name", "description"} {
 		if value, ok := body[key]; ok {
 			if value == nil && key == "description" {
 				continue
 			}
 			s, valid := value.(string)
-			if !valid || key == "name" && s == "" {
-				return nil, 0, bad("invalid " + key)
+			if key == "description" && valid && utf8.RuneCountInString(s) > 4096 {
+				return nil, 0, bad("group description exceeds 4096 characters")
 			}
-		}
-	}
-	if value, ok := body["externalIds"]; ok {
-		if value != nil {
-			if _, valid := value.([]any); !valid {
-				return nil, 0, bad("invalid externalIds")
+			if key == "name" && valid && s == "" {
+				return nil, 0, bad("Invalid Input: groupName")
+			}
+			if !valid {
+				return nil, 0, bad("invalid " + key)
 			}
 		}
 	}
@@ -131,7 +138,7 @@ func (d *Directory) changeGroup(r *http.Request, group *record) (any, int, error
 		}
 		if newAddress != address {
 			if _, exists := d.emails[newAddress]; exists {
-				return nil, 0, conflict("email already exists")
+				return nil, 0, conflict("Entity already exists.")
 			}
 			// Live Directory retains the former primary address as a group
 			// alias after an email rename. Both Directory and Settings resolve it.
@@ -145,7 +152,6 @@ func (d *Directory) changeGroup(r *http.Request, group *record) (any, int, error
 	for _, key := range []string{"name", "description"} {
 		if value, ok := body[key]; ok {
 			if value == nil && key == "description" {
-				delete(group.data, key)
 				continue
 			}
 			s := value.(string)
@@ -155,11 +161,15 @@ func (d *Directory) changeGroup(r *http.Request, group *record) (any, int, error
 	if value, ok := body["externalIds"]; ok {
 		if value == nil {
 			delete(group.data, "externalIds")
-		} else {
+		} else if _, valid := value.([]any); valid {
 			group.data["externalIds"] = value
 		}
 	}
 	group.data["etag"] = etag(str(group.data, "id"), d.idRevision())
+	group.updatedAt = now()
+	if str(group.data, "email") != address {
+		d.refreshMemberEmail(str(group.data, "id"), str(group.data, "email"))
+	}
 	if str(group.data, "email") != address {
 		d.recordActivityLocked("CHANGE_GROUP_EMAIL", "GROUP", group.domain, str(group.data, "id"), "", "", "")
 	}
@@ -169,7 +179,7 @@ func (d *Directory) changeGroup(r *http.Request, group *record) (any, int, error
 	if str(group.data, "description") != oldDescription {
 		d.recordActivityLocked("CHANGE_GROUP_DESCRIPTION", "GROUP", group.domain, str(group.data, "id"), "", "", "")
 	}
-	return clone(group.data), 200, nil
+	return groupView(group), 200, nil
 }
 
 func (d *Directory) idRevision() uint64 { d.next++; return d.next }
@@ -193,13 +203,26 @@ func (d *Directory) deleteGroup(group *record) (any, int, error) {
 
 func (d *Directory) listGroups(r *http.Request) (any, int, error) {
 	q := r.URL.Query()
+	if err := validateGroupQuery(q.Get("query")); err != nil {
+		return nil, 0, err
+	}
 	if order := q.Get("sortOrder"); order != "" && order != "ASCENDING" && order != "DESCENDING" {
 		return nil, 0, bad("invalid sortOrder")
 	}
 	if orderBy := q.Get("orderBy"); orderBy != "" && orderBy != "email" {
 		return nil, 0, bad("invalid orderBy")
 	}
-	domain, err := d.tenant(q, "groups")
+	var domain string
+	var err error
+	if q.Get("customer") == "" && q.Get("domain") == "" && q.Get("userKey") != "" {
+		var user *record
+		user, err = d.lookup("user", q.Get("userKey"))
+		if err == nil {
+			domain = user.domain
+		}
+	} else {
+		domain, err = d.tenant(q, "groups")
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -220,7 +243,7 @@ func (d *Directory) listGroups(r *http.Request) (any, int, error) {
 		if !matchesQuery(group.data, q.Get("query")) {
 			continue
 		}
-		items = append(items, clone(group.data))
+		items = append(items, groupView(group))
 	}
 	sortItems(items, "email", q.Get("sortOrder") == "DESCENDING")
 	items, next, err := page(items, q, 200)
@@ -232,6 +255,29 @@ func (d *Directory) listGroups(r *http.Request) (any, int, error) {
 		result["nextPageToken"] = next
 	}
 	return result, 200, nil
+}
+
+func groupView(group *record) object {
+	data := clone(group.data)
+	if len(group.aliases) == 0 {
+		delete(data, "aliases")
+	}
+	if str(data, "directMembersCount") == "0" {
+		delete(data, "directMembersCount")
+	}
+	return data
+}
+
+var groupQueryPattern = regexp.MustCompile(`^(email|name):('[^']*'|"[^"]*"|[^\s]+)$`)
+
+func validateGroupQuery(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	if !groupQueryPattern.MatchString(strings.TrimSpace(raw)) || strings.Contains(raw, "*") {
+		return unsupported("only simple email/name substring queries are implemented")
+	}
+	return nil
 }
 
 func matchesQuery(data object, query string) bool {

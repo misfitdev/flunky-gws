@@ -29,7 +29,7 @@ Run focused packages while developing, then the full relevant gates before a PR.
 
 For image changes, verify the distroless base is pinned by digest, the binary runs as a fixed non-root UID/GID, and the health check needs no shell. Run the Compose smoke test with a read-only root filesystem, dropped capabilities, and `no-new-privileges`; verify writable mounts and outbound HTTPS webhook delivery. Test startup under a rootless engine where available and report that result separately from non-root execution inside the container.
 
-Complete milestone 1 with standalone floci-gws and local test credentials before milestone 2 adds opt-in integration beside floci-gcp. The same Workspace workflow should pass in each. In the integrated mode, a disposable simulated app obtains a bearer through floci-gcp's service-account JWT bearer `/token` endpoint and configures official Workspace clients with that token source and explicit emulator endpoints. Check the exchange and transmitted bearer separately from authorization: floci-gcp's current opaque token does not prove Workspace scopes, delegated subject, or permissions.
+Complete milestone 1 with standalone floci-gws and local test credentials. Milestone 2 proves full application workflows, including persistent state and restart readback. Milestone 3 adds opt-in integration beside floci-gcp. The same Workspace workflow should pass in each. In the integrated mode, a disposable simulated app obtains a bearer through floci-gcp's service-account JWT bearer `/token` endpoint and configures official Workspace clients with that token source and explicit emulator endpoints. Check the exchange and transmitted bearer separately from authorization: floci-gcp's current opaque token does not prove Workspace scopes, delegated subject, or permissions.
 
 ## Commit and pull request conventions
 
@@ -95,3 +95,5 @@ New behavior needs tests that validate it. Fixes should have regression coverage
 ## Security and conduct
 
 Do not file public issues containing vulnerabilities, tokens, or real customer data. Use the repository's private vulnerability reporting channel when available, or contact the repository owner privately. Follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Acceptance, merge and release checks are owned by this repository. Run `python3 scripts/e2e` for the official-client container scenario and follow [the manual curl guide](docs/E2E_MANUAL.md) for the human equivalent. Downstream application tests belong to their repositories and are not a dependency of floci-gws validation.

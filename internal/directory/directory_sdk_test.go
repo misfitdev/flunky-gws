@@ -470,7 +470,7 @@ func TestOfficialClientUpdateAndListMethods(t *testing.T) {
 		t.Fatal(err)
 	}
 	userAliases, err := api.Users.Aliases.List(user.Id).Do()
-	if err != nil || len(userAliases.Aliases) != 1 {
+	if err != nil || len(userAliases.Aliases) != 2 {
 		t.Fatalf("user aliases: %v %#v", err, userAliases)
 	}
 }

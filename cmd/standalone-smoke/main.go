@@ -93,7 +93,7 @@ func run() error {
 		return fmt.Errorf("group create: %w", err)
 	}
 	defer dir.Groups.Delete(group.Id).Do()
-	if err := waitNotice(notices, groupChannelID, "exists"); err != nil {
+	if err := waitNotice(notices, groupChannelID, "CREATE_GROUP"); err != nil {
 		return err
 	}
 	if got, err := dir.Groups.Get(group.Id).Do(); err != nil || got.Email != groupEmail {
@@ -125,18 +125,18 @@ func run() error {
 	if err := waitNotice(notices, userChannelID, "sync"); err != nil {
 		return err
 	}
-	source, err := dir.Users.Insert(&directory.User{PrimaryEmail: sourceEmail, Name: &directory.UserName{GivenName: "Source", FamilyName: "User"}}).Do()
+	source, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: sourceEmail, Name: &directory.UserName{GivenName: "Source", FamilyName: "User"}}).Do()
 	if err != nil {
 		return fmt.Errorf("source user create: %w", err)
 	}
-	if err := waitNotice(notices, userChannelID, "exists"); err != nil {
+	if err := waitNotice(notices, userChannelID, "add"); err != nil {
 		return err
 	}
-	destination, err := dir.Users.Insert(&directory.User{PrimaryEmail: destEmail, Name: &directory.UserName{GivenName: "Destination", FamilyName: "User"}}).Do()
+	destination, err := dir.Users.Insert(&directory.User{Password: "test-only-password", PrimaryEmail: destEmail, Name: &directory.UserName{GivenName: "Destination", FamilyName: "User"}}).Do()
 	if err != nil {
 		return fmt.Errorf("destination user create: %w", err)
 	}
-	if err := waitNotice(notices, userChannelID, "exists"); err != nil {
+	if err := waitNotice(notices, userChannelID, "add"); err != nil {
 		return err
 	}
 	if got, err := dir.Users.Get(source.Id).Do(); err != nil || got.PrimaryEmail != sourceEmail {
@@ -214,13 +214,13 @@ func run() error {
 	if _, err := dir.Users.Patch(source.Id, &directory.User{Archived: true}).Do(); err != nil {
 		return fmt.Errorf("archive user: %w", err)
 	}
-	if err := waitNotice(notices, updateChannelID, "exists"); err != nil {
+	if err := waitNotice(notices, updateChannelID, "update"); err != nil {
 		return err
 	}
 	if _, err := dir.Users.Patch(source.Id, &directory.User{Suspended: true}).Do(); err != nil {
 		return fmt.Errorf("suspend user: %w", err)
 	}
-	if err := waitNotice(notices, updateChannelID, "exists"); err != nil {
+	if err := waitNotice(notices, updateChannelID, "update"); err != nil {
 		return err
 	}
 	if err := dir.Users.Delete(source.Id).Do(); err != nil {
