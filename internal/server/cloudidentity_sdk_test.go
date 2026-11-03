@@ -68,11 +68,11 @@ func TestOfficialCloudIdentityGroupLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = identity.Groups.Get(lookup.Name).Do()
-	if !errors.As(err, &apiErr) || apiErr.Code != 404 {
+	if !errors.As(err, &apiErr) || apiErr.Code != 403 {
 		t.Fatalf("deleted group: %v", err)
 	}
 	_, err = identity.Groups.Lookup().GroupKeyId(group.Email).Do()
-	if !errors.As(err, &apiErr) || apiErr.Code != 404 {
+	if !errors.As(err, &apiErr) || apiErr.Code != 403 {
 		t.Fatalf("deleted group lookup: %v", err)
 	}
 	_, err = identity.Groups.Create(&cloudidentity.Group{DisplayName: "unsupported"}).Do()
@@ -154,12 +154,18 @@ func TestOfficialCloudIdentityPatchContractAndSecurityMembership(t *testing.T) {
 		{"missing labels", "labels", &cloudidentity.Group{}, 400},
 		{"nonempty label", "labels", &cloudidentity.Group{Labels: map[string]string{"cloudidentity.googleapis.com/groups.discussion_forum": "invalid"}}, 400},
 		{"unmodeled valid label", "labels", &cloudidentity.Group{Labels: map[string]string{"cloudidentity.googleapis.com/groups.discussion_forum": "", "cloudidentity.googleapis.com/groups.locked": ""}}, 501},
-		{"long description", "description", &cloudidentity.Group{Description: strings.Repeat("x", 4097)}, 400},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := identity.Groups.Patch(parentName, test.body).UpdateMask(test.mask).Do()
 			wantError(err, test.code)
 		})
+	}
+	if _, err := identity.Groups.Patch(parentName, &cloudidentity.Group{Description: strings.Repeat("x", 4097)}).UpdateMask("description").Do(); err != nil {
+		t.Fatal(err)
+	}
+	longRead, err := identity.Groups.Get(parentName).Do()
+	if err != nil || len(longRead.Description) != 4097 {
+		t.Fatalf("long description readback: %#v %v", longRead, err)
 	}
 	if _, err := identity.Groups.Patch(parentName, &cloudidentity.Group{DisplayName: "Renamed", Description: "Updated"}).UpdateMask("display_name,description").Do(); err != nil {
 		t.Fatal(err)

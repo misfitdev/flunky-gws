@@ -12,7 +12,7 @@ The GitHub Actions [CI workflow](../.github/workflows/ci.yml) runs on every pull
 | Official Go client / cloud-identity | Group lookup, label patch, readback, and rejected mutation. |
 | Official Go client / sheets | Spreadsheet values, org chart, clear, readback, and unsupported operation. |
 | Official Go client / persistence | SQLite restart, JSON fixtures, failed-write rollback, organization isolation, and pending-notice replay. |
-| Official Go client / recorded-live-contracts | Replays all normalized Directory and Groups Settings live fixtures without credentials. |
+| Official Go client / recorded-live-contracts | Replays normalized Directory, Groups Settings and Cloud Identity live fixtures without credentials. |
 | Official Go client / organization | Configured single-organization boundary and health routing. |
 | Go tests / macOS, Windows | Full Go test suite on both hosted operating systems. |
 | Dependency and workflow security | Pinned `actionlint` and reachable-code `govulncheck`; weekly as well as PR/main. |
