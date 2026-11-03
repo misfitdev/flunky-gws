@@ -68,8 +68,6 @@ Go 1.27.3 or later is required for the patched standard library. The private-rep
 
 For protocol changes, run focused service tests and an official Google Go client round trip. Cover Directory, Groups Settings, Reports, and Data Transfer with their respective clients. For transfer changes, read back Drive and Calendar ownership; a successful transfer status alone is insufficient. For container or integration changes, run the joint Compose workflow with floci-gcp. Report local unit, emulator SDK, container integration, and live Google Workspace evidence separately.
 
-Before editing, check `bd ready` and the relevant issue. Before finishing, update its status and acceptance notes; push the Dolt Beads database to the configured DoltHub remote. Keep secrets and real customer data out of Beads.
-
 ## Code and documentation style
 
 - Use ordinary Go formatting (`gofmt`) and idiomatic error handling. Do not ignore returned errors.

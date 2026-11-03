@@ -8,11 +8,11 @@ This guide is adapted from floci-gcp's contributor guide for a Go-based Google W
 - Add an official Google Go client compatibility case for a supported method.
 - Implement a focused service method, container workflow, or documentation improvement.
 
-Use [Beads](https://github.com/steveyegge/beads) for local project work tracking. Run `bd ready` to find work, `bd show <id>` for its acceptance criteria, and update the issue as work progresses. The project database is synchronized with `misfitdev/fgws` on DoltHub. Never put credentials or real Workspace customer data in an issue.
+Describe planned changes and their acceptance criteria in the relevant issue. Never put credentials or real Workspace customer data in an issue.
 
 ## Getting started
 
-Initial setup requires Go 1.27.3 or later, Docker with Compose, and the Beads CLI for contributors using the shared work tracker. The standalone container commands are in the README. Go 1.27.3 includes the standard-library security fix required by CI.
+Initial setup requires Go 1.27.3 or later and Docker with Compose. The standalone container commands are in the README. Go 1.27.3 includes the standard-library security fix required by CI.
 
 The intended developer checks are:
 
@@ -42,7 +42,7 @@ test(directory): exercise official Go client patch call
 docs: clarify Workspace customer isolation
 ```
 
-Keep PRs focused. Link the Beads issue, list supported API methods, explain the upstream evidence, and distinguish unit tests, official-client tests, container tests, and live-service comparisons. Explain missing tests for behavior changes. Do not add AI tool `Co-Authored-By` trailers; human contributors own attribution.
+Keep PRs focused. Link related issues, list supported API methods, explain the upstream evidence, and distinguish unit tests, official-client tests, container tests, and live-service comparisons. Explain missing tests for behavior changes. Do not add AI tool `Co-Authored-By` trailers; human contributors own attribution.
 
 The [CI workflow](docs/CI.md) runs on pull requests and pushes to `main`, with a weekly vulnerability scan. It has named official-client suites, a full race gate, portable Go tests, and a hardened standalone container workflow. CI uses no live Workspace credentials. The repository is private, and the current GitHub plan does not permit branch protection or rulesets, so checks run but cannot yet be required for merges. There is no automated release workflow. Do not copy floci-gcp's Java build, release schedule, or image tags into this repository.
 
