@@ -1,0 +1,13 @@
+# Replace the joint stack's persistent stores with memory-only state.
+services:
+  floci-gws:
+    environment:
+      FLOCI_GWS_STORAGE_MODE: memory
+      FLOCI_GWS_DB_PATH: !reset null
+    volumes: !reset []
+  floci-gcp:
+    environment:
+      FLOCI_GCP_STORAGE_MODE: memory
+      FLOCI_GCP_STORAGE_PERSISTENT_PATH: !reset null
+    volumes: !reset []
+    tmpfs: ['/app/data']

@@ -24,3 +24,18 @@ To keep state across restarts, use `docker compose -f compose.yaml -f compose.pe
 The opt-in [joint verification setup](docs/JOINT_VERIFICATION.md) runs both emulators on an isolated Docker network; standalone startup remains unchanged.
 
 Run the repository-owned merge check with `python3 scripts/e2e`. The [manual curl guide](docs/E2E_MANUAL.md) performs the same scenario without an application dependency.
+
+## Local development with Just
+
+With [just](https://just.systems) and Docker Compose installed, `just dev` starts only floci-gws; `just joint` starts floci-gws beside the digest-pinned floci-gcp image. **Both persist state by default.** To use memory-only state, set `FLOCI_DEV_PERSISTENCE=off` for the command:
+
+```sh
+just dev                          # GWS with SQLite
+FLOCI_DEV_PERSISTENCE=off just dev # GWS in memory
+just joint                        # GWS and GCP with named volumes
+FLOCI_DEV_PERSISTENCE=off just joint # Both in memory, with no data volumes
+```
+
+Use `just dev-stop` or `just joint-stop` to stop the corresponding stack. When stopping, checking status, or following logs for a memory-only run, set `FLOCI_DEV_PERSISTENCE=off` on that command too; the modes use separate Compose projects. The memory-only joint stack uses tmpfs for floci-gcp's image-declared data directory, so neither container receives a data volume. Stop commands retain persistent volumes. The separate E2E script remains disposable and isolated.
+
+The stacks publish only loopback ports: Workspace at `http://127.0.0.1:4590/` and, for joint mode, GCP at `http://127.0.0.1:4588/`. If a joint host port is occupied, choose free ports, for example `FLOCI_GWS_DEV_PORT=14590 FLOCI_GCP_DEV_PORT=14588 just joint`, and configure the application with those same endpoints. `just dev-status` and `just joint-status` show container status; `just dev-logs` and `just joint-logs` follow logs.

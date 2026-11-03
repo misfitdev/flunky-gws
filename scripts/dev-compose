@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# < 2 )); then
+  echo "usage: scripts/dev-compose dev|joint <docker compose args...>" >&2
+  exit 2
+fi
+
+stack="$1"
+shift
+persistence="${FLOCI_DEV_PERSISTENCE:-on}"
+case "$persistence" in
+  on|off) ;;
+  *) echo "FLOCI_DEV_PERSISTENCE must be on or off" >&2; exit 2 ;;
+esac
+
+case "$stack" in
+  dev)
+    project=fgws-dev
+    files=(-f compose.yaml)
+    if [[ "$persistence" == on ]]; then
+      files+=(-f compose.persistence.yaml)
+    else
+      project=fgws-dev-memory
+    fi
+    ;;
+  joint)
+    project=fgws-joint
+    files=(-f compose.joint.yaml -f compose.dev.yaml)
+    if [[ "$persistence" == off ]]; then
+      project=fgws-joint-memory
+      files+=(-f compose.dev.ephemeral.yaml)
+    fi
+    ;;
+  *) echo "stack must be dev or joint" >&2; exit 2 ;;
+esac
+
+cd "$(dirname "$0")/.."
+exec docker compose -p "$project" "${files[@]}" "$@"
