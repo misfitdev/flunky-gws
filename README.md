@@ -39,3 +39,5 @@ FLOCI_DEV_PERSISTENCE=off just joint # Both in memory, with no data volumes
 Use `just dev-stop` or `just joint-stop` to stop the corresponding stack. When stopping, checking status, or following logs for a memory-only run, set `FLOCI_DEV_PERSISTENCE=off` on that command too; the modes use separate Compose projects. The memory-only joint stack uses tmpfs for floci-gcp's image-declared data directory, so neither container receives a data volume. Stop commands retain persistent volumes. The separate E2E script remains disposable and isolated.
 
 The stacks publish only loopback ports: Workspace at `http://127.0.0.1:4590/` and, for joint mode, GCP at `http://127.0.0.1:4588/`. If a joint host port is occupied, choose free ports, for example `FLOCI_GWS_DEV_PORT=14590 FLOCI_GCP_DEV_PORT=14588 just joint`, and configure the application with those same endpoints. `just dev-status` and `just joint-status` show container status; `just dev-logs` and `just joint-logs` follow logs.
+
+`just joint` uses `dev.test` as the Workspace domain, matching Moss's demo fixtures. Set `FLOCI_GWS_DOMAIN` to the domain used by an existing persistent Workspace store when reusing its volume.
