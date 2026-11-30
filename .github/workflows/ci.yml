@@ -104,6 +104,9 @@ jobs:
           - suite: recorded-live-contracts
             package: ./cmd/...
             pattern: '^TestOfficial.*RecordedLive'
+          - suite: oidc
+            package: ./internal/server
+            pattern: '^TestOIDC'
           - suite: organization
             package: ./internal/server
             pattern: '^(TestConfiguredOrganization|TestHealth)'
@@ -232,6 +235,17 @@ jobs:
           persist-credentials: false
       - name: Run repository-owned E2E
         run: python3 scripts/e2e
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.1
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install Chromium for the browser gate
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oidc-browser"
+          "$RUNNER_TEMP/oidc-browser/bin/pip" install playwright==1.65.2
+          "$RUNNER_TEMP/oidc-browser/bin/python" -m playwright install --with-deps chromium
+      - name: Verify browser sign-in and Pub/Sub in the joint dev stack
+        run: '"$RUNNER_TEMP/oidc-browser/bin/python" scripts/oidc-browser-e2e'
 
   pr-conventions:
     name: PR title and commits

@@ -1,6 +1,6 @@
 # floci-gws
 
-A containerized Google Workspace API emulator for local testing. The Go server is tested with Google's official Go API clients and packaged in a distroless image that runs as a non-root user. The current scope covers Directory group and account CRUDL, member roles, group settings, account archive/suspend/delete/restore, Admin Reports activities, and webhook notices. Offboarding uses the separate Data Transfer API to move modeled Drive and Calendar ownership, with readback to verify it. Full Drive and Calendar APIs are later work. An opt-in integration will run it beside [floci-gcp](https://github.com/floci-io/floci-gcp) so applications can test Workspace and GCP calls in the same local environment.
+A containerized Google Workspace API emulator for local testing. The Go server is tested with Google's official Go API clients and packaged in a distroless image that runs as a non-root user. The current scope covers Directory group and account CRUDL, member roles, group settings, account archive/suspend/delete/restore, Admin Reports activities, and webhook notices. Offboarding uses the separate Data Transfer API to move modeled Drive and Calendar ownership, with readback to verify it. Full Drive and Calendar APIs are later work. An opt-in integration runs it beside [floci-gcp](https://github.com/floci-io/floci-gcp) so applications can test Workspace and GCP calls in the same local environment.
 
 The standalone container, Directory v1 routes, Groups Settings v1 `get`/`patch`/`update`, Admin Reports v1 activity and watch routes, and a narrow Data Transfer v1 workflow are implemented. Narrow Cloud Identity v1 group labels and Sheets v4 values/chart methods are also available, along with opt-in SQLite state. Milestone 1 delivers standalone floci-gws. Milestone 2 adds the Workspace methods and persistent state required for full application workflows. Milestone 3 adds opt-in integration beside floci-gcp. The repository-owned E2E runner exercises the integrated mode, obtaining a test bearer from floci-gcp and using official Go clients against both containers. This exercises the OAuth request flow but does not validate Workspace permissions. See the [implementation plan](docs/PLAN.md), [Directory support matrix](docs/DIRECTORY_SUPPORT.md), [Groups Settings support](docs/GROUP_SETTINGS_SUPPORT.md), [Reports support](docs/REPORTS_SUPPORT.md), [Data Transfer support](docs/DATA_TRANSFER_SUPPORT.md), [Cloud Identity support](docs/CLOUD_IDENTITY_SUPPORT.md), [Sheets support](docs/SHEETS_SUPPORT.md), and [persistence guide](docs/PERSISTENCE.md) for scope and current limits. The [API parity audit](docs/API_PARITY_AUDIT.md) separates observed live behavior, documentation evidence, and remaining gaps. [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) describe how to develop it.
 
@@ -39,3 +39,15 @@ FLOCI_DEV_PERSISTENCE=off just joint # Both in memory, with no data volumes
 Use `just dev-stop` or `just joint-stop` to stop the corresponding stack. When stopping, checking status, or following logs for a memory-only run, set `FLOCI_DEV_PERSISTENCE=off` on that command too; the modes use separate Compose projects. The memory-only joint stack uses tmpfs for floci-gcp's image-declared data directory, so neither container receives a data volume. Stop commands retain persistent volumes. The separate E2E script remains disposable and isolated.
 
 The stacks publish only loopback ports: Workspace at `http://127.0.0.1:4590/` and, for joint mode, GCP at `http://127.0.0.1:4588/`. If a joint host port is occupied, choose free ports, for example `FLOCI_GWS_DEV_PORT=14590 FLOCI_GCP_DEV_PORT=14588 just joint`, and configure the application with those same endpoints. `just dev-status` and `just joint-status` show container status; `just dev-logs` and `just joint-logs` follow logs.
+
+## Local Google sign-in
+
+Opt in by setting the issuer and registering your app's exact callback. For a host application listening on port 8080:
+
+```sh
+FLOCI_GWS_OIDC_ISSUER=http://127.0.0.1:4590 \
+FLOCI_GWS_OIDC_CLIENTS='[{"client_id":"local-app","client_secret":"local-test-secret","redirect_uris":["http://127.0.0.1:8080/callback"]}]' \
+just joint
+```
+
+Seed a Directory account in `example.test` and point your app's local OIDC discovery at `http://127.0.0.1:4590`. The account picker is for test accounts. Configure the app's GCP SDK endpoints and backend credentials separately. See the [OIDC support guide](docs/OIDC_SUPPORT.md) for client configuration, container networking, and the browser-to-Pub/Sub check.

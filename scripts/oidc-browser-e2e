@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Use Chromium with a repository-owned relying party and the joint dev stack."""
+import argparse
+import os
+import pathlib
+import selectors
+import socket
+import subprocess
+import tempfile
+import uuid
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+COMPOSE = ["bash", "scripts/dev-compose", "joint"]
+
+
+def ports():
+    with socket.socket() as workspace, socket.socket() as gcp, socket.socket() as app:
+        for listener in (workspace, gcp, app):
+            listener.bind(("127.0.0.1", 0))
+        return [str(listener.getsockname()[1]) for listener in (workspace, gcp, app)]
+
+
+def check_browser(command, env, container=None):
+    app = subprocess.Popen(
+        command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, bufsize=1,
+    )
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(app.stdout, selectors.EVENT_READ)
+            if not selector.select(timeout=45):
+                raise RuntimeError("relying party did not become ready")
+            origin = app.stdout.readline().strip()
+        if not origin.startswith("http://127.0.0.1:"):
+            raise RuntimeError(f"unexpected relying party origin: {origin!r}")
+        with sync_playwright() as playwright:
+            # The Docker app uses a network alias for the same issuer URL.
+            chromium_args = ["--host-resolver-rules=MAP workspace.test 127.0.0.1", "--no-proxy-server"] if container else []
+            browser = playwright.chromium.launch(args=chromium_args)
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(10_000)
+                response = page.request.post(origin + "/publish")
+                if response.status != 401:
+                    raise RuntimeError("Pub/Sub action was available before sign-in")
+                page.goto(origin)
+                page.get_by_role("link", name="Sign in with Google").click()
+                expect(page.get_by_role("heading", name="Choose a Workspace test account")).to_be_visible()
+                page.get_by_role("button", name="oidc-browser@example.test").click()
+                expect(page.get_by_text("Signed in as oidc-browser@example.test", exact=True)).to_be_visible()
+                page.get_by_role("button", name="Verify Pub/Sub").click()
+                expect(page.get_by_text("Pub/Sub round trip passed", exact=True)).to_be_visible()
+            finally:
+                browser.close()
+    finally:
+        if container:
+            # Stopping the attached Compose client alone can leave its container running.
+            subprocess.run(["docker", "container", "rm", "--force", container], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        if app.poll() is None:
+            app.terminate()
+            try:
+                app.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                app.kill()
+                app.wait(timeout=5)
+        app.stdout.close()
+
+
+def existing_stack(directory):
+    workspace_port = os.environ.get("FLOCI_GWS_DEV_PORT", "4590")
+    gcp_port = os.environ.get("FLOCI_GCP_DEV_PORT", "4588")
+    env = os.environ | {
+        "FLOCI_GWS_ENDPOINT": f"http://127.0.0.1:{workspace_port}",
+        "FLOCI_GCP_ENDPOINT": f"http://127.0.0.1:{gcp_port}",
+    }
+    binary = str(directory / "workspace-e2e")
+    subprocess.run(["go", "build", "-o", binary, "./cmd/workspace-e2e"], cwd=ROOT, check=True, timeout=180)
+    check_browser([binary, "oidc-browser"], env)
+
+
+def disposable_stack(directory):
+    workspace_port, gcp_port, app_port = ports()
+    issuer = f"http://workspace.test:{workspace_port}"
+    env = os.environ | {
+        "FLOCI_DEV_PROJECT": "fgws-browser-" + uuid.uuid4().hex[:12],
+        "FLOCI_DEV_PERSISTENCE": "on",
+        "FLOCI_GWS_DEV_PORT": workspace_port,
+        "FLOCI_GCP_DEV_PORT": gcp_port,
+        "FLOCI_GWS_OIDC_ISSUER": issuer,
+        "FLOCI_GWS_OIDC_CLIENTS": "",
+    }
+    # Use the same issuer port in both network namespaces. Outbound DNS is
+    # unnecessary because the alias and the browser mapping are both local.
+    override = directory / "issuer.yaml"
+    override.write_text(f"""services:
+  floci-gws:
+    environment:
+      FLOCI_GWS_ADDR: ":{workspace_port}"
+    ports: !override ["127.0.0.1:{workspace_port}:{workspace_port}"]
+    networks:
+      default:
+        aliases: [workspace.test]
+""")
+    compose = COMPOSE + ["-f", str(override), "--profile", "e2e"]
+    try:
+        subprocess.run(compose + ["build", "workspace-e2e"], cwd=ROOT, env=env, check=True, timeout=600)
+        subprocess.run(compose + ["up", "-d", "--build", "--wait", "--wait-timeout", "90", "floci-gws", "floci-gcp"],
+                       cwd=ROOT, env=env, check=True, timeout=600)
+        container = env["FLOCI_DEV_PROJECT"] + "-app"
+        check_browser(compose + [
+            "run", "--name", container, "-T", "--no-deps", "-p", f"127.0.0.1:{app_port}:8080",
+            "-e", f"FLOCI_GWS_ENDPOINT={issuer}",
+            "-e", f"FLOCI_GWS_OIDC_E2E_ORIGIN=http://127.0.0.1:{app_port}",
+            "workspace-e2e", "oidc-browser",
+        ], env, container=container)
+    except Exception:
+        subprocess.run(compose + ["logs", "--no-color", "--tail", "60"], cwd=ROOT, env=env, timeout=30)
+        raise
+    finally:
+        subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], cwd=ROOT, env=env, check=True, timeout=60)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--existing", action="store_true", help="use a disposable running joint stack")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="fgws-browser-") as directory:
+        check = existing_stack if args.existing else disposable_stack
+        check(pathlib.Path(directory))
+    print("PASS: browser account picker, OIDC callback and session, authenticated Pub/Sub publish and readback")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 
 	"github.com/misfitdev/floci-gws/internal/directory"
+	"github.com/misfitdev/floci-gws/internal/oidc"
 	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
 
@@ -12,20 +15,50 @@ func Handler() http.Handler {
 	return handler(directory.New())
 }
 
+type OIDCConfig struct {
+	Issuer  string
+	Clients []oidc.ClientRegistration
+}
+
 func HandlerForOrganization(domain string) (http.Handler, error) {
-	store, err := directory.NewForDomain(domain)
-	if err != nil {
-		return nil, err
-	}
-	return handler(store), nil
+	result, _, err := Open(context.Background(), domain, "", OIDCConfig{})
+	return result, err
 }
 
 func HandlerForOrganizationSQLite(domain, path string) (http.Handler, func() error, error) {
-	store, err := directory.OpenForDomain(domain, path)
+	if path == "" {
+		return nil, nil, errors.New("database path is required")
+	}
+	return Open(context.Background(), domain, path, OIDCConfig{})
+}
+
+// Open configures the Workspace server and optional OIDC issuer for one organization.
+// An empty database path selects in-memory storage.
+func Open(ctx context.Context, domain, path string, config OIDCConfig) (http.Handler, func() error, error) {
+	var store *directory.Directory
+	var err error
+	if path == "" {
+		store, err = directory.NewForDomain(domain)
+	} else {
+		store, err = directory.OpenForDomain(domain, path)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	return store.PersistedHTTP(handler(store)), store.Close, nil
+	handler := handler(store)
+	if path != "" {
+		handler = store.PersistedHTTP(handler)
+	}
+	if config.Issuer != "" {
+		issuer, err := oidc.New(ctx, store, config.Issuer, config.Clients)
+		if err != nil {
+			return nil, nil, errors.Join(err, store.Close())
+		}
+		handler = issuer.Wrap(handler)
+	} else if len(config.Clients) > 0 {
+		return nil, nil, errors.Join(errors.New("OIDC client configuration requires an OIDC issuer"), store.Close())
+	}
+	return handler, store.Close, nil
 }
 
 func handler(store *directory.Directory) http.Handler {

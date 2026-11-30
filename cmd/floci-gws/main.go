@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,27 +45,34 @@ func run() error {
 	if mode == "" {
 		mode = "memory"
 	}
-	var handler http.Handler
-	var closeStore func() error
-	var err error
+	var path string
 	switch mode {
 	case "memory":
-		handler, err = server.HandlerForOrganization(os.Getenv("FLOCI_GWS_DOMAIN"))
 	case "sqlite":
-		handler, closeStore, err = server.HandlerForOrganizationSQLite(os.Getenv("FLOCI_GWS_DOMAIN"), os.Getenv("FLOCI_GWS_DB_PATH"))
+		path = os.Getenv("FLOCI_GWS_DB_PATH")
+		if path == "" {
+			return errors.New("FLOCI_GWS_DB_PATH is required in sqlite mode")
+		}
 	default:
 		return errors.New("FLOCI_GWS_STORAGE_MODE must be memory or sqlite")
 	}
+	oidc := server.OIDCConfig{Issuer: os.Getenv("FLOCI_GWS_OIDC_ISSUER")}
+	if raw := os.Getenv("FLOCI_GWS_OIDC_CLIENTS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &oidc.Clients); err != nil {
+			return errors.New("FLOCI_GWS_OIDC_CLIENTS must be a JSON array of client registrations")
+		}
+	}
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
+	handler, closeStore, err := server.Open(startupCtx, os.Getenv("FLOCI_GWS_DOMAIN"), path, oidc)
+	cancelStartup()
 	if err != nil {
 		return fmt.Errorf("initialize state: %w", err)
 	}
-	if closeStore != nil {
-		defer func() {
-			if err := closeStore(); err != nil {
-				slog.Error("close state", "error", err)
-			}
-		}()
-	}
+	defer func() {
+		if err := closeStore(); err != nil {
+			slog.Error("close state", "error", err)
+		}
+	}()
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,

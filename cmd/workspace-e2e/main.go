@@ -84,7 +84,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) != 2 {
-		return errors.New("usage: workspace-e2e seed|verify|queue|replay|finish")
+		return errors.New("usage: workspace-e2e seed|verify|queue|replay|finish|oidc-lookup|oidc-browser")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -103,6 +103,10 @@ func run() error {
 		err = s.verify(true)
 	case "finish":
 		err = s.finish()
+	case "oidc-lookup":
+		err = s.oidcLookup()
+	case "oidc-browser":
+		err = s.oidcBrowser()
 	default:
 		err = errors.New("unknown E2E stage")
 	}
@@ -119,7 +123,7 @@ func connect(ctx context.Context) (*scenario, error) {
 	gcp := strings.TrimRight(os.Getenv("FLOCI_GCP_ENDPOINT"), "/") + "/"
 	for _, endpoint := range []string{base, gcp} {
 		u, e := url.Parse(endpoint)
-		if e != nil || u.Scheme != "http" || !(u.Hostname() == "floci-gws" || u.Hostname() == "floci-gcp" || u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
+		if e != nil || u.Scheme != "http" || !(u.Hostname() == "floci-gws" || u.Hostname() == "workspace.test" || u.Hostname() == "floci-gcp" || u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
 			return nil, fmt.Errorf("E2E requires explicit local HTTP endpoints: %q", endpoint)
 		}
 	}

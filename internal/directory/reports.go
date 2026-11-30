@@ -9,14 +9,14 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/misfitdev/floci-gws/internal/callback"
 )
 
 type auditRecord struct {
@@ -246,7 +246,7 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 	}
 	id, address := str(body, "id"), str(body, "address")
 	target, err := url.Parse(address)
-	if id == "" || len(id) > 64 || len(str(body, "token")) > 256 || err != nil || !allowedCallback(target) || str(body, "type") != "web_hook" {
+	if id == "" || len(id) > 64 || len(str(body, "token")) > 256 || err != nil || !callback.Allowed(target) || str(body, "type") != "web_hook" {
 		return nil, 0, bad("invalid channel")
 	}
 	if existing := d.watches[id]; existing != nil && !existing.expires.After(time.Now()) {
@@ -326,31 +326,6 @@ func (d *Directory) startMemoryWatchLocked(watch *watchRegistration) {
 			d.stopWatchLocked(watch)
 		}
 	})
-}
-
-func allowedCallback(target *url.URL) bool {
-	if target == nil || target.Hostname() == "" || target.User != nil || target.Fragment != "" {
-		return false
-	}
-	if target.Scheme == "https" {
-		return true
-	}
-	if target.Scheme != "http" {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSuffix(target.Hostname(), "."))
-	if host == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return true
-	}
-	for _, allowed := range strings.Split(os.Getenv("FLOCI_GWS_HTTP_CALLBACK_HOSTS"), ",") {
-		if host == strings.ToLower(strings.TrimSpace(allowed)) {
-			return true
-		}
-	}
-	return false
 }
 
 func (d *Directory) stopWatchLocked(watch *watchRegistration) {

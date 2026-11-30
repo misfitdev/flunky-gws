@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/misfitdev/floci-gws/internal/callback"
 )
 
 func TestHTTPCallbackDestinationPolicy(t *testing.T) {
@@ -20,12 +22,12 @@ func TestHTTPCallbackDestinationPolicy(t *testing.T) {
 	}
 	t.Setenv("FLOCI_GWS_HTTP_CALLBACK_HOSTS", "app,host.docker.internal")
 	for _, raw := range []string{"http://127.0.0.1:3000/hook", "http://[::1]:3000/hook", "http://app:3000/hook", "http://host.docker.internal:3000/hook", "https://callback.example/hook"} {
-		if !allowedCallback(parse(raw)) {
+		if !callback.Allowed(parse(raw)) {
 			t.Fatalf("valid callback rejected: %s", raw)
 		}
 	}
 	for _, raw := range []string{"http://internal.example/hook", "http://192.168.1.2/hook", "ftp://app/hook", "http://user:pass@app/hook", "http://app/hook#fragment"} {
-		if allowedCallback(parse(raw)) {
+		if callback.Allowed(parse(raw)) {
 			t.Fatalf("callback accepted outside policy: %s", raw)
 		}
 	}

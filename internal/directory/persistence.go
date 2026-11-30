@@ -21,6 +21,8 @@ import (
 	"github.com/gofrs/flock"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/misfitdev/floci-gws/internal/callback"
 )
 
 type pendingNotice struct {
@@ -325,7 +327,7 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 			return errors.New("legacy watch uses unimplemented target-resource filtering; stop and recreate that channel before upgrading")
 		}
 		target, err := url.Parse(str(watch.Channel, "address"))
-		if str(watch.Channel, "id") != id || id == "" || len(id) > 64 || err != nil || !allowedCallback(target) {
+		if str(watch.Channel, "id") != id || id == "" || len(id) > 64 || err != nil || !callback.Allowed(target) {
 			return fmt.Errorf("invalid channel relationship %q", id)
 		}
 		if watch.Kind != "reports" && watch.Kind != "users" && watch.Kind != "aliases" {
@@ -517,12 +519,32 @@ func migrate(db *sql.DB) error {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 3 {
+	if version > 4 {
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
-	if version == 3 {
-		return nil
+	if version < 3 {
+		if err := migrateRecords(db, version); err != nil {
+			return err
+		}
 	}
+	if version < 4 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`CREATE TABLE oidc_state (
+			issuer TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL,
+			PRIMARY KEY (issuer, name)
+		); PRAGMA user_version=4`); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	return nil
+}
+
+func migrateRecords(db *sql.DB, version int) error {
 	if version == 1 {
 		var legacy int
 		if err := db.QueryRow("SELECT count(*) FROM outbox WHERE state <> 'sync'").Scan(&legacy); err != nil {

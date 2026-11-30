@@ -163,6 +163,14 @@ All validation commands, fixtures, SDK runners and CI gates required for accepta
 - Prioritize APIs from concrete consumer workflows. For each, write a versioned method support matrix and official Go client tests before claiming compatibility.
 - Cover API-specific behavior such as Drive media upload, Gmail MIME/message formats, Calendar time zones and recurrence, or Sheets batch operations when that API is selected.
 
+### 9. Google OIDC sign-in (milestone 5)
+
+- Enable the local OIDC issuer explicitly with `FLOCI_GWS_OIDC_ISSUER`. Configure a single HTTP(S) origin with identical issuer metadata, discovery, and JWT `iss` values. It must be reachable by the browser and the relying party. The local issuer exposes Google-shaped paths for discovery, authorization, token exchange, JWKS, and UserInfo.
+- Register confidential clients with exact callback URIs. Use configured clients or the local fixture registration endpoint. The browser can select an active Workspace Directory account. Allow an explicit `login_hint` for noninteractive tests. Exclude suspended, archived, deleted, and guest accounts.
+- Issue a 60-second single-use authorization code bound to client, redirect URI, optional nonce, and any supplied PKCE challenge. Check the account again at exchange. Sign ID tokens with RS256 and issue separate one-hour opaque UserInfo tokens. Apply standard OIDC scope-controlled claims and use the immutable Directory user ID as `sub`.
+- Store signing keys and fixture client registrations separately from portable Workspace fixtures in SQLite. Memory mode regenerates keys, and all in-flight codes and UserInfo tokens are cleared on process restart. Keep OIDC issuance and credentials separate from milestone 4 delegation.
+- Verify both a standard OIDC client and the browser sign-in, application session, and Pub/Sub round trip in the joint dev topology. Verify Directory group lookup by `sub` separately with the existing GCP test bearer in local/open mode. See [OIDC support](OIDC_SUPPORT.md) for wire details and sample setup.
+
 ## Compatibility evidence and scope control
 
 For every method, record the upstream REST reference, discovery version, generated client behavior, and tests that prove it. A local SDK test proves the emulator accepts that SDK's requests; it does not prove exact parity with live Google Workspace. If a discrepancy matters and a test tenant is available, capture a disposable live-service comparison with the same API version and permissions. State what was and was not checked.

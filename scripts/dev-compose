@@ -36,4 +36,4 @@ case "$stack" in
 esac
 
 cd "$(dirname "$0")/.."
-exec docker compose -p "$project" "${files[@]}" "$@"
+exec docker compose -p "${FLOCI_DEV_PROJECT:-$project}" "${files[@]}" "$@"
