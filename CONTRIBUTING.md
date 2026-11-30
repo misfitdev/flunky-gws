@@ -12,7 +12,7 @@ Describe planned changes and their acceptance criteria in the relevant issue. Ne
 
 ## Getting started
 
-Initial setup requires Go 1.27.3 or later and Docker with Compose. The standalone container commands are in the README. Go 1.27.3 includes the standard-library security fix required by CI.
+Initial setup requires Go 1.27.4 or later and Docker with Compose. The standalone container commands are in the README. Go 1.27.4 includes the standard-library security fix required by CI.
 
 The intended developer checks are:
 

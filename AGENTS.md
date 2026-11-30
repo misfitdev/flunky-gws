@@ -64,7 +64,7 @@ go vet ./...
 docker build -t floci-gws:local .
 ```
 
-Go 1.27.3 or later is required for the patched standard library. The private-repository [CI matrix](docs/CI.md) runs named official-client suites and the standalone container workflow. CI has no live Workspace credentials; report live-service proof separately. GitHub branch protection is unavailable on the current private-repository plan, so passing CI cannot be described as an enforced merge requirement.
+Go 1.27.4 or later is required for the patched standard library. The private-repository [CI matrix](docs/CI.md) runs named official-client suites and the standalone container workflow. CI has no live Workspace credentials; report live-service proof separately. GitHub branch protection is unavailable on the current private-repository plan, so passing CI cannot be described as an enforced merge requirement.
 
 For protocol changes, run focused service tests and an official Google Go client round trip. Cover Directory, Groups Settings, Reports, and Data Transfer with their respective clients. For transfer changes, read back Drive and Calendar ownership; a successful transfer status alone is insufficient. For container or integration changes, run the joint Compose workflow with floci-gcp. Report local unit, emulator SDK, container integration, and live Google Workspace evidence separately.
 

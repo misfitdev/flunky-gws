@@ -21,7 +21,7 @@ The GitHub Actions [CI workflow](../.github/workflows/ci.yml) runs on every pull
 
 The API suite matrix is intentionally one suite per implemented Workspace surface, plus a persistence suite. When adding an API, add its official-client tests and a named matrix entry. The full race job still runs every package. The container job exercises the standalone emulator in memory and SQLite modes, including a forced stop and volume readback. Repository-owned persistent API verification belongs to milestone 2, and floci-gcp integration belongs to milestone 3. Neither SDK tests nor the container job claim live Google parity.
 
-Run the local equivalents with Go 1.27.3 or later:
+Run the local equivalents with Go 1.27.4 or later:
 
 ```sh
 gofmt -l cmd internal
@@ -33,7 +33,7 @@ go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
 ```
 
-Follow [standalone verification](STANDALONE_VERIFICATION.md) for the Docker checks. Compose maps `host.docker.internal` to Docker's host gateway so the emulator can deliver notices to the host smoke app on Linux runners. Go 1.27.2 is affected by `GO-2026-6809` in `crypto/x509`; the module minimum and pinned builder image use 1.27.3. The private repository has GitHub Actions enabled. GitHub currently returns `403` with “Upgrade to GitHub Pro or make this repository public” for branch protection and rulesets, so the workflow cannot be made a required status check on this plan. Do not treat a green local run or an unrequired workflow as a protected merge gate. No release or publishing workflow is configured.
+Follow [standalone verification](STANDALONE_VERIFICATION.md) for the Docker checks. Compose maps `host.docker.internal` to Docker's host gateway so the emulator can deliver notices to the host smoke app on Linux runners. The module minimum and pinned builder image use Go 1.27.4, which fixes `GO-2026-6859` in `net/http`. The private repository has GitHub Actions enabled. GitHub currently returns `403` with “Upgrade to GitHub Pro or make this repository public” for branch protection and rulesets, so the workflow cannot be made a required status check on this plan. Do not treat a green local run or an unrequired workflow as a protected merge gate. No release or publishing workflow is configured.
 
 ## Merge-to-main E2E check
 
