@@ -22,15 +22,24 @@ func (d *Directory) OIDCUser(key string) (oidc.User, bool) {
 	if d.storageErr != nil {
 		return oidc.User{}, false
 	}
-	user := d.users[key]
-	if user == nil {
-		address := strings.ToLower(key)
-		user = d.users[d.emails[address].id]
-		if user != nil && str(user.data, "primaryEmail") != address {
-			return oidc.User{}, false
-		}
+	return d.oidcUser(d.findWorkspaceUserLocked(key))
+}
+
+// findWorkspaceUserLocked accepts an opaque ID or canonical primary email.
+func (d *Directory) findWorkspaceUserLocked(key string) *record {
+	if user := d.users[key]; user != nil {
+		return user
 	}
-	return d.activeOIDCUser(user)
+	address := strings.ToLower(key)
+	ref := d.emails[address]
+	if ref.kind != "user" {
+		return nil
+	}
+	user := d.users[ref.id]
+	if user == nil || str(user.data, "primaryEmail") != address {
+		return nil
+	}
+	return user
 }
 
 func (d *Directory) OIDCUsers() []oidc.User {
@@ -43,7 +52,7 @@ func (d *Directory) OIDCUsers() []oidc.User {
 	}
 	users := make([]oidc.User, 0, len(d.users))
 	for _, record := range d.users {
-		if user, active := d.activeOIDCUser(record); active {
+		if user, active := d.oidcUser(record); active {
 			users = append(users, user)
 		}
 	}
@@ -51,8 +60,13 @@ func (d *Directory) OIDCUsers() []oidc.User {
 	return users
 }
 
-func (d *Directory) activeOIDCUser(user *record) (oidc.User, bool) {
-	if user == nil || user.deleted || user.domain != d.configured || user.data["archived"] == true || user.data["suspended"] == true || user.data["isGuestUser"] == true {
+func (d *Directory) activeWorkspaceUser(user *record) bool {
+	return user != nil && !user.deleted && user.domain == d.configured &&
+		user.data["archived"] != true && user.data["suspended"] != true && user.data["isGuestUser"] != true
+}
+
+func (d *Directory) oidcUser(user *record) (oidc.User, bool) {
+	if !d.activeWorkspaceUser(user) {
 		return oidc.User{}, false
 	}
 	name, _ := user.data["name"].(map[string]any)

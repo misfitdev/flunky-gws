@@ -88,6 +88,9 @@ def disposable_stack(directory):
         "FLOCI_DEV_PERSISTENCE": "on",
         "FLOCI_GWS_DEV_PORT": workspace_port,
         "FLOCI_GCP_DEV_PORT": gcp_port,
+        "FLOCI_GWS_AUTH_MODE": "local",
+        "FLOCI_GWS_DWD_TOKEN_URL": "",
+        "FLOCI_GWS_DWD_ADMIN_TOKEN": "",
         "FLOCI_GWS_OIDC_ISSUER": issuer,
         "FLOCI_GWS_OIDC_CLIENTS": "",
     }

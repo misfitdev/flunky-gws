@@ -13,7 +13,7 @@ go run ./cmd/standalone-smoke
 docker compose down
 ```
 
-Compose binds the host port to loopback and runs the distroless image with a read-only root filesystem, no Linux capabilities, and no privilege escalation. The server requires `FLOCI_GWS_AUTH_MODE=local` and `FLOCI_GWS_DOMAIN`; the former is a test-only mode and does not authorize Workspace requests. Compose sets the domain to `example.test`. HTTP webhook callbacks are limited to loopback and the comma-separated hostnames in `FLOCI_GWS_HTTP_CALLBACK_HOSTS`; Compose allows `host.docker.internal` for local callbacks. The standalone smoke app uses official Google Go clients and a local callback listener to exercise the full milestone 1 workflow. See [standalone verification](docs/STANDALONE_VERIFICATION.md) for the gate. Directory v1, Groups Settings v1, Admin Reports v1, Data Transfer v1, emulator-only ownership fixtures, and `/healthz` routes are available. Run `go test ./...` and `go vet ./...` for source checks.
+Compose binds the host port to loopback and runs the distroless image with a read-only root filesystem, no Linux capabilities, and no privilege escalation. Set `FLOCI_GWS_DOMAIN` for the modeled organization. Compose defaults to test-only `FLOCI_GWS_AUTH_MODE=local`. Enable `enforcing` to validate delegated Workspace credentials. Compose sets the domain to `example.test`. HTTP webhook callbacks are limited to loopback and the comma-separated hostnames in `FLOCI_GWS_HTTP_CALLBACK_HOSTS`; Compose allows `host.docker.internal` for local callbacks. The standalone smoke app uses official Google Go clients and a local callback listener to exercise the full milestone 1 workflow. See [standalone verification](docs/STANDALONE_VERIFICATION.md) for the gate. Directory v1, Groups Settings v1, Admin Reports v1, Data Transfer v1, emulator-only ownership fixtures, and `/healthz` routes are available. Run `go test ./...` and `go vet ./...` for source checks.
 
 To keep state across restarts, use `docker compose -f compose.yaml -f compose.persistence.yaml up -d --build floci-gws`. This mounts a writable volume at `/state` while the root filesystem stays read-only. See the [persistence guide](docs/PERSISTENCE.md) for seed/reset/export and recovery behavior.
 
@@ -51,3 +51,8 @@ just joint
 ```
 
 Seed a Directory account in `example.test` and point your app's local OIDC discovery at `http://127.0.0.1:4590`. The account picker is for test accounts. Configure the app's GCP SDK endpoints and backend credentials separately. See the [OIDC support guide](docs/OIDC_SUPPORT.md) for client configuration, container networking, and the browser-to-Pub/Sub check.
+
+
+## Local Workspace delegation
+
+For apps that use a service account on behalf of a Workspace user, enable `FLOCI_GWS_AUTH_MODE=enforcing`, set the local token URL and control token, and register a service-account public key with its Workspace scopes. This mode runs standalone and validates the delegated user and permitted methods. [DWD setup and method matrix](docs/DWD_SUPPORT.md)

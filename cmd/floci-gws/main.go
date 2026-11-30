@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/misfitdev/floci-gws/internal/dwd"
 	"github.com/misfitdev/floci-gws/internal/server"
 )
 
@@ -34,8 +35,18 @@ func main() {
 }
 
 func run() error {
-	if os.Getenv("FLOCI_GWS_AUTH_MODE") != "local" {
-		return errors.New("FLOCI_GWS_AUTH_MODE=local is required for the current test-only server")
+	modeAuth := os.Getenv("FLOCI_GWS_AUTH_MODE")
+	dwdURL, dwdAdmin := os.Getenv("FLOCI_GWS_DWD_TOKEN_URL"), os.Getenv("FLOCI_GWS_DWD_ADMIN_TOKEN")
+	var delegation *dwd.Config
+	switch modeAuth {
+	case "local":
+		if dwdURL != "" || dwdAdmin != "" {
+			return errors.New("DWD configuration requires FLOCI_GWS_AUTH_MODE=enforcing")
+		}
+	case "enforcing":
+		delegation = &dwd.Config{TokenURL: dwdURL, AdminToken: dwdAdmin}
+	default:
+		return errors.New("FLOCI_GWS_AUTH_MODE must be local or enforcing")
 	}
 	addr := os.Getenv("FLOCI_GWS_ADDR")
 	if addr == "" {
@@ -63,7 +74,7 @@ func run() error {
 		}
 	}
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
-	handler, closeStore, err := server.Open(startupCtx, os.Getenv("FLOCI_GWS_DOMAIN"), path, oidc)
+	handler, closeStore, err := server.OpenWithAuth(startupCtx, os.Getenv("FLOCI_GWS_DOMAIN"), path, oidc, delegation)
 	cancelStartup()
 	if err != nil {
 		return fmt.Errorf("initialize state: %w", err)
@@ -91,7 +102,7 @@ func run() error {
 			slog.Error("graceful shutdown failed", "error", err)
 		}
 	}()
-	slog.Info("listening", "addr", addr, "auth_mode", "local")
+	slog.Info("listening", "addr", addr, "auth_mode", modeAuth)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

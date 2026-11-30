@@ -40,3 +40,6 @@ Follow [standalone verification](STANDALONE_VERIFICATION.md) for the Docker chec
 `Workspace E2E gate` runs `python3 scripts/e2e` for pull requests, merge queues and main pushes. It uses only this repository and the pinned floci-gcp image. Any failed assertion or timeout fails the check, prints service logs and cleans up disposable resources. The [manual guide](E2E_MANUAL.md) follows the same scenario. Configure this exact check as required when branch protection is available. GitHub currently returns HTTP 403 requiring Pro or public visibility for branch protection on this private repository, so enforced merge blocking is not yet available; a workflow file alone does not enforce it.
 
 The OIDC suite uses `go-oidc` and `oauth2` against the emulator. The Workspace E2E gate also verifies an in-network OIDC login and Directory group lookup, then runs a separate Chromium check against the joint dev topology. See [OIDC verification](OIDC_SUPPORT.md#verification).
+
+
+The DWD suite uses official Workspace clients and the service-account JWT token source. The standalone container job runs `python3 scripts/dwd-e2e` to verify enforcement, grant durability, and token behavior after a forced restart. See the [DWD support matrix](DWD_SUPPORT.md#verification).

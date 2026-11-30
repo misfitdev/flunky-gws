@@ -383,7 +383,7 @@ func TestOIDCMigratesSchemaThree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec("DROP TABLE oidc_state; PRAGMA user_version=3")
+	_, err = db.Exec("DROP TABLE oidc_state; DROP TABLE dwd_grants; PRAGMA user_version=3")
 	if closeErr := db.Close(); err != nil || closeErr != nil {
 		t.Fatalf("prepare v3 database: %v", errors.Join(err, closeErr))
 	}

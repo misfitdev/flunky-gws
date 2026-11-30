@@ -25,7 +25,7 @@ The target is one configured Workspace organization. The standalone runtime requ
 | 2 | Persistent Workspace workflows | floci-gws and its repository-owned SDK runner | Explicit emulator endpoints and local test credentials | Official clients verify the supported APIs, state invariants, restart readback and notification replay independently of downstream applications. |
 | 3 | With floci-gcp | floci-gws and floci-gcp, plus a disposable simulated app runner | App obtains an OAuth-shaped bearer from floci-gcp `/token` and sends it to floci-gws | The milestone 2 workflows and a GCP SDK request succeed; token exchange and bearer propagation are observed. |
 
-Milestone 2 extends the API surface required by actual consumer workflows and adds persistent, seedable state. It starts after standalone milestone 1 and must pass before milestone 3. The floci-gws server uses the same Workspace state and API behavior in all modes. It never calls floci-gcp to serve a Workspace request. The with-floci-gcp mode tests an application integration, not Workspace authorization: floci-gcp's current token is an opaque stub. A future mode that validates scopes and delegated identity needs its own explicit contract.
+Milestone 2 extends the API surface required by actual consumer workflows and adds persistent, seedable state. It starts after standalone milestone 1 and must pass before milestone 3. The floci-gws server uses the same Workspace state and API behavior in all modes. It never calls floci-gcp to serve a Workspace request. The with-floci-gcp workflow uses the opaque bearer from floci-gcp in open/local mode. Milestone 4 specifies the separate Workspace authorization contract.
 
 ## Initial service scope
 
@@ -162,6 +162,13 @@ All validation commands, fixtures, SDK runners and CI gates required for accepta
 
 - Prioritize APIs from concrete consumer workflows. For each, write a versioned method support matrix and official Go client tests before claiming compatibility.
 - Cover API-specific behavior such as Drive media upload, Gmail MIME/message formats, Calendar time zones and recurrence, or Sheets batch operations when that API is selected.
+
+### Workspace domain-wide delegation (milestone 4)
+
+- Keep standalone and joint open/local mode available. Opt in to Workspace-owned enforcement with `FLOCI_GWS_AUTH_MODE=enforcing`. Validate a service-account RS256 assertion, exact local token audience, lifetime, configured numeric client-ID scope grant, and active delegated subject.
+- Authorize each supported REST method using its accepted scopes and the current Directory role. The first model recognizes organization administrators and ordinary active users. Administrative APIs require the admin flag. Sheets supports its spreadsheet scopes with organization-wide test resources.
+- Revoke access immediately on a material grant change. Preserve grants in SQLite and clear outstanding tokens on restart. Keep control routes behind a separate emulator administrator credential and exclude grants from portable fixtures.
+- Serialize grant changes and current-role checks with API mutations and SQLite commits. Exercise official Go clients and a standalone container using the [DWD support matrix](DWD_SUPPORT.md). OIDC sign-in and floci-gcp credentials remain separate.
 
 ### 9. Google OIDC sign-in (milestone 5)
 

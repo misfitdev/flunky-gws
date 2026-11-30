@@ -11,6 +11,9 @@ def main():
     project = "fgws-e2e-" + uuid.uuid4().hex[:12]
     compose = ["docker", "compose", "-p", project, "-f", str(ROOT / "compose.joint.yaml"), "--profile", "e2e", "--profile", "smoke"]
     env = os.environ | {
+        "FLOCI_GWS_AUTH_MODE": "local",
+        "FLOCI_GWS_DWD_TOKEN_URL": "",
+        "FLOCI_GWS_DWD_ADMIN_TOKEN": "",
         "FLOCI_GWS_OIDC_ISSUER": "http://floci-gws:4590",
         "FLOCI_GWS_OIDC_CLIENTS": "",
     }

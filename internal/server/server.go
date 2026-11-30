@@ -6,13 +6,14 @@ import (
 	"net/http"
 
 	"github.com/misfitdev/floci-gws/internal/directory"
+	"github.com/misfitdev/floci-gws/internal/dwd"
 	"github.com/misfitdev/floci-gws/internal/oidc"
 	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
 
 // Handler creates an isolated in-memory Workspace API server.
 func Handler() http.Handler {
-	return handler(directory.New())
+	return handler(directory.New(), false)
 }
 
 type OIDCConfig struct {
@@ -35,6 +36,10 @@ func HandlerForOrganizationSQLite(domain, path string) (http.Handler, func() err
 // Open configures the Workspace server and optional OIDC issuer for one organization.
 // An empty database path selects in-memory storage.
 func Open(ctx context.Context, domain, path string, config OIDCConfig) (http.Handler, func() error, error) {
+	return OpenWithAuth(ctx, domain, path, config, nil)
+}
+
+func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, delegated *dwd.Config) (http.Handler, func() error, error) {
 	var store *directory.Directory
 	var err error
 	if path == "" {
@@ -45,8 +50,15 @@ func Open(ctx context.Context, domain, path string, config OIDCConfig) (http.Han
 	if err != nil {
 		return nil, nil, err
 	}
-	handler := handler(store)
-	if path != "" {
+	handler := handler(store, delegated != nil)
+	var authority *dwd.Authority
+	if delegated != nil {
+		authority, err = dwd.New(ctx, store, *delegated)
+		if err != nil {
+			return nil, nil, errors.Join(err, store.Close())
+		}
+		handler = store.GuardedHTTP(handler, authority.Authorize)
+	} else if path != "" {
 		handler = store.PersistedHTTP(handler)
 	}
 	if config.Issuer != "" {
@@ -58,10 +70,13 @@ func Open(ctx context.Context, domain, path string, config OIDCConfig) (http.Han
 	} else if len(config.Clients) > 0 {
 		return nil, nil, errors.Join(errors.New("OIDC client configuration requires an OIDC issuer"), store.Close())
 	}
+	if authority != nil {
+		handler = authority.Wrap(handler, store.SerializedHTTP, config.Issuer != "")
+	}
 	return handler, store.Close, nil
 }
 
-func handler(store *directory.Directory) http.Handler {
+func handler(store *directory.Directory, enforcing bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -73,6 +88,9 @@ func handler(store *directory.Directory) http.Handler {
 	mux.HandleFunc("/admin/reports_v1/channels/stop", store.ServeReportsHTTP)
 	mux.HandleFunc("/admin/datatransfer/v1/", store.ServeDataTransferHTTP)
 	mux.HandleFunc("/_floci/fixtures/", store.ServeFixturesHTTP)
+	if enforcing {
+		mux.HandleFunc("POST /_floci/fixtures/dwd/admins", store.ServeDWDAdminFixture)
+	}
 	mux.HandleFunc("/_floci/state", store.ServeStateFixturesHTTP)
 	mux.HandleFunc("/groups/v1/groups/", store.ServeSettingsHTTP)
 	mux.HandleFunc("/v1/groups", store.ServeCloudIdentityHTTP)

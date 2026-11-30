@@ -220,7 +220,7 @@ func TestPersistentSchemaMigrationFromVersionZero(t *testing.T) {
 	}
 	defer db.Close()
 	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 4 {
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
 		t.Fatalf("migration version: %d, %v", version, err)
 	}
 	var marker string

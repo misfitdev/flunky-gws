@@ -104,6 +104,9 @@ jobs:
           - suite: recorded-live-contracts
             package: ./cmd/...
             pattern: '^TestOfficial.*RecordedLive'
+          - suite: dwd
+            package: ./internal/server
+            pattern: '^TestDWD'
           - suite: oidc
             package: ./internal/server
             pattern: '^TestOIDC'
@@ -217,6 +220,8 @@ jobs:
           docker compose -f compose.yaml -f compose.persistence.yaml up -d --no-build --wait --wait-timeout 120 floci-gws
           curl --fail --silent --show-error http://127.0.0.1:4590/admin/directory/v1/groups/1 |
             jq -e '.email == "persistent@example.test"'
+      - name: Verify standalone Workspace delegation across forced restart
+        run: python3 scripts/dwd-e2e
       - name: Emulator logs on failure
         if: failure()
         run: docker compose -f compose.yaml -f compose.persistence.yaml logs --no-color floci-gws

@@ -519,7 +519,7 @@ func migrate(db *sql.DB) error {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 4 {
+	if version > 5 {
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
 	if version < 3 {
@@ -528,20 +528,34 @@ func migrate(db *sql.DB) error {
 		}
 	}
 	if version < 4 {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if _, err := tx.Exec(`CREATE TABLE oidc_state (
+		if err := migrateAuthTable(db, 4, `CREATE TABLE oidc_state (
 			issuer TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL,
 			PRIMARY KEY (issuer, name)
-		); PRAGMA user_version=4`); err != nil {
+		)`); err != nil {
 			return err
 		}
-		return tx.Commit()
+	}
+	if version < 5 {
+		return migrateAuthTable(db, 5, `CREATE TABLE dwd_grants (
+			client_id TEXT PRIMARY KEY NOT NULL, grant_json BLOB NOT NULL
+		)`)
 	}
 	return nil
+}
+
+func migrateAuthTable(db *sql.DB, version int, schema string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", version)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func migrateRecords(db *sql.DB, version int) error {
@@ -644,6 +658,22 @@ func (d *Directory) Close() error {
 // PersistedHTTP commits a successful mutating request before its response is
 // visible. The request lock serializes mutation, snapshot, and rollback.
 func (d *Directory) PersistedHTTP(next http.Handler) http.Handler {
+	return d.workspaceHTTP(next, nil, true)
+}
+
+// GuardedHTTP serializes authorization with the operation and any SQLite
+// commit. Rejected requests never enter the snapshot/mutation/outbox path.
+func (d *Directory) GuardedHTTP(next http.Handler, guard func(http.ResponseWriter, *http.Request) bool) http.Handler {
+	return d.workspaceHTTP(next, guard, true)
+}
+
+// SerializedHTTP uses the same lock for independent auth control and token
+// exchange operations. Their records are not part of Workspace snapshots.
+func (d *Directory) SerializedHTTP(next http.Handler) http.Handler {
+	return d.workspaceHTTP(next, nil, false)
+}
+
+func (d *Directory) workspaceHTTP(next http.Handler, guard func(http.ResponseWriter, *http.Request) bool, persist bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.requestMu.Lock()
 		defer d.requestMu.Unlock()
@@ -651,7 +681,10 @@ func (d *Directory) PersistedHTTP(next http.Handler) http.Handler {
 			writeError(w, errors.New("state unavailable after rollback failure"))
 			return
 		}
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		if guard != nil && !guard(w, r) {
+			return
+		}
+		if !persist || d.db == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
 			next.ServeHTTP(w, r)
 			return
 		}

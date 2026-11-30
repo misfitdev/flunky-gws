@@ -185,35 +185,43 @@ func validUserNameChange(current object, value any, partial bool) bool {
 }
 
 func (d *Directory) insertUser(r *http.Request) (any, int, error) {
-	body, err := decode(r)
+	user, err := d.createUserLocked(r)
 	if err != nil {
 		return nil, 0, err
+	}
+	return user, http.StatusOK, nil
+}
+
+func (d *Directory) createUserLocked(r *http.Request) (object, error) {
+	body, err := decode(r)
+	if err != nil {
+		return nil, err
 	}
 	address, domain, err := email(str(body, "primaryEmail"))
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if d.configured != "" && domain != d.configured {
-		return nil, 0, bad("user is outside configured organization")
+		return nil, bad("user is outside configured organization")
 	}
 	if !validUserName(body["name"]) {
-		return nil, 0, bad("givenName and familyName are required")
+		return nil, bad("givenName and familyName are required")
 	}
 	if err := validatePassword(body, true); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	for _, field := range []string{"archived", "suspended", "changePasswordAtNextLogin"} {
 		if raw, ok := body[field]; ok {
 			if _, valid := raw.(bool); !valid {
-				return nil, 0, bad("invalid " + field)
+				return nil, bad("invalid " + field)
 			}
 		}
 	}
 	if _, exists := d.emails[address]; exists {
-		return nil, 0, conflict("email already exists")
+		return nil, conflict("email already exists")
 	}
 	if path := str(body, "orgUnitPath"); path != "" && !d.hasOrgUnit(domain, path) {
-		return nil, 0, bad("orgUnitPath not found")
+		return nil, bad("orgUnitPath not found")
 	}
 	id := d.id()
 	data := writableUser(body)
@@ -243,7 +251,7 @@ func (d *Directory) insertUser(r *http.Request) (any, int, error) {
 		d.primary = domain
 	}
 	d.recordActivityLocked("CREATE_USER", "USER", domain, id, id, "add", "")
-	return clone(data), 200, nil
+	return clone(data), nil
 }
 
 func (d *Directory) insertGuest(r *http.Request) (any, int, error) {
@@ -431,6 +439,11 @@ func (d *Directory) makeAdmin(r *http.Request, user *record) (any, int, error) {
 	if !valid {
 		return nil, 0, bad("status is required")
 	}
+	d.setAdminStatusLocked(user, status)
+	return object{}, 200, nil
+}
+
+func (d *Directory) setAdminStatusLocked(user *record, status bool) {
 	user.data["isAdmin"] = status
 	user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
 	name := "REVOKE_ADMIN_PRIVILEGE"
@@ -438,7 +451,6 @@ func (d *Directory) makeAdmin(r *http.Request, user *record) (any, int, error) {
 		name = "GRANT_ADMIN_PRIVILEGE"
 	}
 	d.recordActivityLocked(name, "USER", user.domain, str(user.data, "id"), str(user.data, "id"), "makeAdmin", "")
-	return object{}, 200, nil
 }
 
 func (d *Directory) listUsers(r *http.Request) (any, int, error) {
