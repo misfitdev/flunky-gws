@@ -181,3 +181,44 @@ func TestDeleteUnconfirmedWaitsForLatePropagation(t *testing.T) {
 		t.Fatalf("late-visible group: err=%v deletes=%d", err, deletes.Load())
 	}
 }
+
+func TestDeleteUnconfirmedDoesNotStartDeleteItCannotFinish(t *testing.T) {
+	UnconfirmedRetryInterval = 10 * time.Millisecond
+	t.Cleanup(func() { UnconfirmedRetryInterval = 2 * time.Second })
+	start := time.Now()
+	var deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/probe@example.test":
+			// Visible only in the last 15% of the budget, too late to verify
+			// and delete it before the deadline.
+			if time.Since(start) < 850*time.Millisecond {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"error":{"code":404,"message":"not found"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":"g1","email":"probe@example.test","name":"probe-run"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/g1":
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprint(w, `{"id":"g1","email":"probe@example.test","name":"probe-run"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/admin/directory/v1/groups/g1":
+			deletes.Add(1)
+			time.Sleep(100 * time.Millisecond)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	api, err := directory.NewService(t.Context(), option.WithoutAuthentication(), option.WithEndpoint(srv.URL+"/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), start.Add(time.Second))
+	defer cancel()
+	err = DeleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0)
+	if err == nil || !strings.Contains(err.Error(), "verify it manually") || deletes.Load() != 0 {
+		t.Fatalf("err=%v deletes=%d, want a manual-verification report and no half-finished delete", err, deletes.Load())
+	}
+}

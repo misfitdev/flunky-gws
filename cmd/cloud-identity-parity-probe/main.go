@@ -254,16 +254,23 @@ func run(c configuration) (runErr error) {
 	defer func() {
 		cleanupOne := func(cleanupCtx context.Context, group *ci.Group) {
 			var cleanupErr error
-			// An unconfirmed create can become visible late, so look it up
-			// until this fixture's cleanup deadline.
+			// An unconfirmed create can become visible late. Look it up until
+			// three quarters of this fixture's budget, leaving time to delete
+			// a group found on the last lookup.
+			lookupCtx := cleanupCtx
+			if deadline, ok := cleanupCtx.Deadline(); ok {
+				var cancel context.CancelFunc
+				lookupCtx, cancel = context.WithDeadline(cleanupCtx, deadline.Add(-time.Until(deadline)/4))
+				defer cancel()
+			}
 			for group.Name == "" {
-				lookup, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
+				lookup, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(lookupCtx).Do()
 				if err == nil {
 					group.Name = lookup.Name
 					transport.allowed[group.Name] = group.GroupKey.Id
 					break
 				}
-				if waitErr := probegroup.Wait(cleanupCtx, 2*time.Second); waitErr != nil {
+				if waitErr := probegroup.Wait(lookupCtx, 2*time.Second); waitErr != nil {
 					runErr = errors.Join(runErr, fmt.Errorf("cleanup unconfirmed %s, verify it manually: %w", group.GroupKey.Id, errors.Join(err, waitErr)))
 					return
 				}
@@ -303,7 +310,7 @@ func run(c configuration) (runErr error) {
 				if c.mode == "live" {
 					op, err := api.Groups.Delete(group.Name).Context(cleanupCtx).Do()
 					var status *googleapi.Error
-					deleteUncertain = deleteUncertain || err != nil && (!errors.As(err, &status) || status.Code >= 500) || op != nil && !op.Done
+					deleteUncertain = deleteUncertain || err != nil && (!errors.As(err, &status) || status.Code >= 500) || op != nil && (!op.Done || ambiguousStatus(op.Error))
 					if err == nil {
 						_, err = completed(op)
 					}
@@ -327,17 +334,19 @@ func run(c configuration) (runErr error) {
 				runErr = errors.Join(runErr, fmt.Errorf("cleanup %s (%s), verify it manually: %w", group.Name, group.GroupKey.Id, cleanupErr))
 			}
 		}
-		// Confirmed groups share one budget; each unconfirmed create gets its
-		// own, so a slow lookup cannot starve the confirmed deletes.
-		confirmedCtx, cancelConfirmed := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancelConfirmed()
+		// Each fixture gets its own budget, and confirmed groups go first, so a
+		// slow fixture cannot starve the others.
 		var unconfirmed []*ci.Group
 		for i := len(groups) - 1; i >= 0; i-- {
 			if groups[i].Name == "" {
 				unconfirmed = append(unconfirmed, groups[i])
 				continue
 			}
-			cleanupOne(confirmedCtx, groups[i])
+			func() {
+				ctx, cancel := context.WithTimeout(context.Background(), confirmedCleanup)
+				defer cancel()
+				cleanupOne(ctx, groups[i])
+			}()
 		}
 		for _, group := range unconfirmed {
 			func() {
@@ -617,8 +626,12 @@ func run(c configuration) (runErr error) {
 // createLive returns a fixture for cleanup whenever the create may have
 // committed. Cleanup resolves it by email and deletes it only if its display
 // name carries this run's prefix.
-// unconfirmedCleanup bounds lookups of each create whose outcome is unknown.
-var unconfirmedCleanup = 2 * time.Minute
+// Per-fixture cleanup budgets. Each request may take up to 30 seconds, so a
+// confirmed group still has room to retry and confirm a delete.
+var (
+	confirmedCleanup   = 3 * time.Minute
+	unconfirmedCleanup = 2 * time.Minute
+)
 
 func createLive(ctx context.Context, api *ci.Service, c configuration, label, email string) (*ci.Group, error) {
 	op, err := api.Groups.Create(&ci.Group{Parent: "customers/" + c.customer, GroupKey: &ci.EntityKey{Id: email}, DisplayName: c.prefix + "-" + label, Description: "Original", Labels: map[string]string{discussion: ""}}).InitialGroupConfig("EMPTY").Context(ctx).Do()

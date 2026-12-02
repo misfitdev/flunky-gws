@@ -114,11 +114,17 @@ func DeleteUnconfirmed(ctx context.Context, api *directory.Service, address, nam
 		defer cancel()
 	}
 	interval := max(delay, UnconfirmedRetryInterval)
+	// Stop looking up early enough to verify and delete a group found on the
+	// last lookup: a 404 does not prove absence while a create propagates.
+	lookupCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		lookupCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/4))
+		defer cancel()
+	}
 	var last error
-	// Retry lookups until the caller's cleanup deadline: a 404 does not prove
-	// absence while a committed create propagates.
 	for {
-		group, err := api.Groups.Get(address).Context(ctx).Do()
+		group, err := api.Groups.Get(address).Context(lookupCtx).Do()
 		if err == nil {
 			if group == nil || group.Id == "" || !strings.EqualFold(group.Email, address) || group.Name != name {
 				return fmt.Errorf("group %s resolves without this run's identity; verify it manually", address)
@@ -133,7 +139,7 @@ func DeleteUnconfirmed(ctx context.Context, api *directory.Service, address, nam
 		if errors.As(err, &status) && status.Code < 500 && status.Code != http.StatusNotFound && status.Code != http.StatusTooManyRequests {
 			break
 		}
-		if err := Wait(ctx, interval); err != nil {
+		if err := Wait(lookupCtx, interval); err != nil {
 			last = errors.Join(last, err)
 			break
 		}
