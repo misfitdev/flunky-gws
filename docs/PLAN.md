@@ -2,7 +2,7 @@
 
 ## Goal and current state
 
-Build a Go server that implements selected Google Workspace REST APIs closely enough for unmodified application code using Google's official Go API clients to run in local tests. Package it as a container that can share a Docker network with floci-gcp. The standalone server and Directory, Groups Settings, Reports, and Data Transfer slices exist; their current limits are in the linked support matrices.
+Build a Go server that implements selected Google Workspace REST APIs closely enough for application code using Google's official Go API clients to run in local tests. Package it as a container that can share a Docker network with floci-gcp. The repository has standalone and joint operation, SQLite persistence, local sign-in and delegated Workspace authorization. The current methods and limits are in the [service support matrices](../README.md#supported-api-surfaces). The milestones below define project scope and acceptance criteria.
 
 The target is one configured Workspace organization. The standalone runtime requires `FLOCI_GWS_DOMAIN` and accepts Directory users and groups only in that primary domain. `my_customer` resolves to its synthetic customer ID before any resource exists; requests targeting a different customer or domain are rejected. External group members and guest email addresses can still use other domains. Secondary domains within one Workspace organization are not modeled yet. Isolated package tests can construct an unconfigured store to exercise protocol edge cases; the container always uses the configured boundary.
 

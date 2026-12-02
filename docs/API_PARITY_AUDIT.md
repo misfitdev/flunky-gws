@@ -1,6 +1,6 @@
 # API compatibility audit - 2026-11-01
 
-This audit found and corrected successful responses that hid missing behavior, incorrect notification contracts, error mismatches, and persistence failure paths. Supported behavior has several independent forms of evidence below. This is not a claim of complete Google Workspace parity.
+This dated audit records the fixes and evidence available on November 1–2, 2026. For current coverage, use the [coverage guide](COVERAGE.md) and the service support matrices linked by the [README](../README.md#supported-api-surfaces).
 
 ## Evidence
 
@@ -13,7 +13,7 @@ This audit found and corrected successful responses that hid missing behavior, i
 | Reports/Directory notifications | Official push guides, SDK event/payload/filter tests in memory and SQLite, retries/stop/generation tests, callback read-after-commit, restart replay. | Prior live Reports reads cover only selected group audit events. Exact live webhook payloads and all mutation-to-event mappings remain unverified. |
 | Data Transfer v1 | Official-client tests with Drive and Calendar ownership readback, rejection, and persistent restart. | No live ownership transfer; scope acquisition is blocked. Completion timing and live failure parity remain unverified. |
 | Partial responses | `fields` parser/projection validated against official discovery response schemas, fuzzed, and tested through official clients; live invalid-selector rejection and non-mutation observed. | Unsupported methods still remain unsupported. Discovery schemas do not prove all dynamic response behavior. |
-| Persistence | SQLite schema 0/1/2 migration tests, SQL relationship constraints, organization binding, writer exclusion, atomic state/audit/outbox rollback, corrupt fixture rejection, clean restart, retry replay, stale-channel generation isolation. | One writer; each mutation rewrites resource rows. Local fixture scale and local filesystems are the target. |
+| Persistence | SQLite schema 0/1/2 migration tests, SQL relationship constraints, organization binding, writer exclusion, atomic state/audit/outbox rollback, corrupt fixture rejection, clean restart, retry replay, stale-channel generation isolation. | One writer. At the time of this audit, each mutation rewrote resource rows. Current writes apply row changes. [Persistence guide](PERSISTENCE.md) |
 | Hardened container | Static distroless build; UID/GID 65532, read-only root, dropped capabilities, no privilege escalation; official-client smoke from host and app container in memory and SQLite modes; SIGTERM exit 0. | Rootless engines and other host platforms were not separately tested during this audit. |
 | Forced container restart | SIGKILL with a failed pending callback, restart on the same named volume, resource and pending JSON payload/token replay, synchronous callback readback of committed state. | At-least-once delivery; duplicates can occur around acknowledgement. |
 
@@ -59,7 +59,7 @@ All above checks passed locally during this audit. The vulnerability scan found 
 
 ## Remaining compatibility limits
 
-OAuth scopes, delegated administrators, principals, licensing, quotas, secondary domains, propagation delays, and many valid API operations are not modeled. Cloud Identity has the bounded live evidence described above; Sheets error messages still have documentation/SDK evidence rather than observed live-service evidence. Explicit `501` responses are deliberate emulator limitations, not promises that Google rejects those requests. Full API parity is not claimed. Joint operation with the GCP emulator is a separate milestone.
+The audit ran before local delegated authorization and sign-in were implemented. Current scope is described in the [DWD guide](DWD_SUPPORT.md) and [OIDC guide](OIDC_SUPPORT.md). Licensing, quotas, secondary domains, and propagation delays remain outside the modeled scope. Cloud Identity has the bounded live evidence described above; Sheets error messages still have documentation/SDK evidence rather than observed live-service evidence. Explicit `501` responses are deliberate emulator limitations, not promises that Google rejects those requests. Joint operation with the GCP emulator is covered by the [joint verification workflow](JOINT_VERIFICATION.md).
 
 
 ## Validation ownership

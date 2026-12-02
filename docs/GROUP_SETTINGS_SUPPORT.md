@@ -1,6 +1,6 @@
 # Groups Settings v1 support
 
-The in-memory server implements the published `/groups/v1/groups/{groupUniqueId}` path through Google's official `google.golang.org/api/groupssettings/v1` Go client. Its generated client needs `option.WithEndpoint(serverURL + "/groups/v1/groups/")`; unlike Directory, its endpoint is the **complete groups collection base path**.
+The emulator serves `/groups/v1/groups/{groupUniqueId}` in both memory and SQLite modes. Configure the official `google.golang.org/api/groupssettings/v1` Go client with `option.WithEndpoint(serverURL + "/groups/v1/groups/")`. This client needs the full groups collection base path.
 
 | Method | Emulator behavior |
 |---|---|
@@ -9,6 +9,8 @@ The in-memory server implements the published `/groups/v1/groups/{groupUniqueId}
 | `groups.update` | Merges supplied fields, including sparse `PUT` bodies, as observed against live Google; a full GET resource can also be sent back. |
 
 Settings are attached to the Directory group record. A Directory rename or description change appears in Settings; changing name or description through Settings updates Directory too. Directory email changes preserve settings under the new address and retain the old primary address as an alias, as observed in Directory and Settings live readbacks. Group deletion removes settings; a later Settings GET returns HTTP 404 `notFound` with `A system error has occurred`. The emulator resolves group aliases through its local Directory index; explicit live alias creation could not be confirmed because both ID- and email-keyed attempts returned Directory HTTP `403 forbidden`, `Not Authorized to access this resource/api`, after a convergence pause. Google did not identify the missing privilege or policy. A numeric Directory group ID is rejected with the live-observed HTTP `400` invalid-ID error.
+
+For a fresh group, the first successful Settings write can return the legacy favorite-reply permission as `NONE` while the next GET shows the normalized value. The emulator tracks that first write across SQLite restart. Later writes mirror `whoCanAssistContent`, including transitions through `NONE`. The first-write behavior has recorded live evidence. The later transition through `NONE` is covered by emulator SDK tests.
 
 The field inventory covers all 63 fields in the Groups Settings v1 discovery revision `20220614`. Fresh groups expose 55 default fields captured from a live disposable group, plus identity fields. Documented enum choices and string-boolean fields are validated; the observed 1,000-character footer limit is enforced. Live Google accepted a name and description longer than the discovery text's stated limits, so this emulator does not enforce those limits yet. Validated live interactions include membership visibility versus discoverability, external joining, `NONE_CAN_POST` without archive-only mode, invalid visibility enums, and current/legacy permission mappings. See the [live validation matrix](GROUP_SETTINGS_VALIDATION.md) for exact responses and limits of that evidence.
 

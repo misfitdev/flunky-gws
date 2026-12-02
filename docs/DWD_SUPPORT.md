@@ -11,7 +11,7 @@ export FLOCI_GWS_DWD_ADMIN_TOKEN="$(openssl rand -hex 32)"
 just dev
 ```
 
-Set the token URL to the exact URL that your app uses for exchange, including the port and `/token` path. In Docker-only use, this can be `http://floci-gws:4590/token`. The admin token is a separate credential for emulator control operations. Use at least 24 non-whitespace characters. Compose publishes Workspace to host loopback. Keep fixture routes and local signing credentials on trusted test networks.
+Set the token URL to the exact audience your app puts in its JWT, including the port and `/token` path. Most clients default the audience to the URL they call. In Docker-only use, both can be `http://floci-gws:4590/token`. The admin token is a separate credential for emulator control operations. Use at least 24 non-whitespace characters. Compose publishes Workspace to host loopback. Keep fixture routes and local signing credentials on trusted test networks.
 
 The admin token goes in `Authorization: Bearer <admin token>` for the control routes below. It cannot call a Workspace API.
 
@@ -97,4 +97,4 @@ python3 scripts/dwd-e2e
 python3 scripts/e2e
 ```
 
-The standalone DWD gate uses a disposable SQLite volume and an official Go Directory client from the host. It checks a delegated write, forced restart, durable grant and group readback, rejection of the previous bearer, and immediate grant revocation. The separate joint gate exercises the default local/open Workspace and floci-gcp workflow.
+The standalone DWD gate uses a disposable SQLite volume and an official Go Directory client from the host. Docker assigns the loopback transport port. The client uses a fixed JWT audience across restart and discovers the published transport port before each stage. The gate checks a delegated write, forced restart, durable grant and group readback, rejection of the previous bearer, and immediate grant revocation. The separate joint gate exercises the default local Workspace and floci-gcp workflow.

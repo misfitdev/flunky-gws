@@ -42,6 +42,8 @@ These tests used the delegated admin in the configured test tenant, official Go 
 
 ## Live validation matrix
 
+The recorded archive suite covers enabling archive mode and restoring posting after disabling it. The separate `archive_transition` probe suite measures what happens when a group already in archive mode receives a posting permission other than `NONE_CAN_POST`, both with and without an explicit `archiveOnly=true`. These transitions still need live readback before the emulator rule changes.
+
 Every mutation below must target a newly created group whose display name and email begin with `floci-gcp-`. Wait for Directory and Groups Settings readback after creation; after each settings mutation, wait for `groups.get` to converge before interpreting the next result. Delete only groups whose current name is verified to retain the prefix. Do not modify users or existing groups.
 
 | Area | Values and interactions to compare | Evidence to capture |
@@ -69,12 +71,21 @@ The field classification, live comparison, and container gates were completed fo
 - The discovery-only `whoCanAddExternalMembers` field echoed both published enum values in raw PATCH responses and rejected an invalid value, but remained absent from GET. The generated Go client does not expose it, so application code using that client cannot set it directly.
 - The public Settings API only configures mail, moderation, and Collaborative Inbox behavior. This issue does not prove delivery, role enforcement, or conversation assignment.
 
-The current Directory store accepts arbitrary group domains and derives a customer from each domain. A configured single-organization boundary belongs to the standalone milestone, outside this Settings-specific issue; see the [plan](PLAN.md#goal-and-current-state).
+The emulator runs a single configured Workspace organization. Recorded tenant policies may differ from the organization you configure locally.
 
-### Reproducible differential probe
+### Reproduce a differential probe
 
-The [probe](../cmd/group-settings-probe/main.go) creates and deletes its own prefix-guarded group. It waits eight seconds after successful live mutations and two seconds after rejected ones. The [fixtures](fixtures) contain local and live JSONL traces for `core`, `legacy`, `methods`, `interactions`, `mail`, `archive`, `reply_validation`, `identity`, `invalid_enums`, `invalid_booleans`, and `raw`. Group identity and the tenant domain are omitted or normalized. Run, for example, `mise exec -- go run ./cmd/group-settings-probe -mode live -suite archive -output /tmp/archive-live.jsonl`, then compare with `python3 tools/compare_group_settings.py docs/fixtures/group-settings-archive-local.jsonl /tmp/archive-live.jsonl`. On 2026-10-27, all 130 saved case records across the eleven suites matched on status, reason, message, readback, raw PATCH response fields, and explicit identity checks. These traces cover only their listed cases; the live tenant can change behavior.
+The [probe](../cmd/group-settings-probe/main.go) creates a disposable group, records its ID, and verifies its identity before cleanup. It waits eight seconds after successful live mutations and two seconds after rejected ones. The [fixtures](fixtures) store normalized local and live traces for the existing suites. The October 27, 2026 run compared 130 saved cases across eleven suites. Those results cover the recorded tenant and cases.
+
+For an authorized live run of the existing archive suite, use the commands below. The comparator reports differences in statuses, errors, checks, and readback. Missing fields, explicit nulls, and JSON types are compared separately.
+
+```sh
+go run ./cmd/group-settings-probe -mode live -suite archive -output /tmp/archive-live.jsonl
+python3 tools/compare_group_settings.py docs/fixtures/group-settings-archive-local.jsonl /tmp/archive-live.jsonl
+```
+
+For the unresolved transition, select `-suite archive_transition`. Run the same suite against the local emulator to produce a comparison file. [Live probe safety](../CONTRIBUTING.md#running-live-probes)
 
 ## Setup needed for live checks
 
-`groupssettings.googleapis.com` is enabled in the test Cloud project. The delegated service account can call `groups.get`, `patch`, and `update` with `https://www.googleapis.com/auth/apps.groups.settings`; the admin subject has effective privileges for the tested settings. This is separate from the Admin SDK API and Directory scopes. Future live runs still need to check that these prerequisites hold.
+Use an authorized disposable Workspace test tenant. Set `FLOCI_GWS_LIVE_ADMIN_EMAIL` to the delegated admin and `GOOGLE_APPLICATION_CREDENTIALS` to the test service-account key file. Enable the Groups Settings and Admin SDK APIs in the test project. The delegated account needs `https://www.googleapis.com/auth/apps.groups.settings` for Settings and `https://www.googleapis.com/auth/admin.directory.group` for Directory fixture operations. Keep credentials and tenant identities out of shared traces.

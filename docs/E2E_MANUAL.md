@@ -14,15 +14,20 @@ dc up -d --build --wait --wait-timeout 90 floci-gws floci-gcp
 export E2E_GWS=http://127.0.0.1:${FLOCI_GWS_MANUAL_PORT:-4590}
 export E2E_GCP=http://127.0.0.1:${FLOCI_GCP_MANUAL_PORT:-4588}
 curl --fail "$E2E_GWS/healthz"
+E2E_WORK=$(mktemp -d)
+(umask 077; openssl rand -hex 32 > "$E2E_WORK/callback-token")
+printf 'Callback work directory: %s\n' "$E2E_WORK"
 ```
 
-The manual override publishes loopback ports and permits callbacks to the Docker host on Linux and macOS. In a second terminal, start:
+The manual override publishes the emulators on loopback. In a second terminal, set `E2E_WORK` to the directory printed above. Bind the callback receiver to an address Docker can reach. The example uses all IPv4 interfaces for portability. Use a private test network or bind to the specific Docker-reachable interface.
 
 ```sh
-python3 scripts/e2e-callback
+E2E_CALLBACK_TOKEN="$(cat "$E2E_WORK/callback-token")" \
+  python3 scripts/e2e-callback --listen 0.0.0.0 --log "$E2E_WORK/notices.jsonl"
 ```
 
-The receiver listens on port 8099. Inspect received notices at any point:
+The receiver listens on port 8099 and serves notice history on loopback.
+It keeps up to 16 MiB of history in the run directory across restarts. Reuse the same token and log on restart.
 
 ```sh
 curl --fail http://127.0.0.1:8099/events | jq
@@ -33,7 +38,6 @@ curl --fail http://127.0.0.1:8099/events | jq
 Generate a disposable key and a signed service-account-shaped assertion. The token endpoint is a local stub; it does not verify Google delegation or Workspace scopes.
 
 ```sh
-E2E_WORK=$(mktemp -d)
 openssl genrsa -out "$E2E_WORK/key.pem" 2048
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 E2E_HEADER=$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | b64url)
@@ -52,8 +56,10 @@ Use that bearer for every subsequent API request. The automated client additiona
 ## 3. Register a Reports watch and create the group
 
 ```sh
-gws -X POST "$E2E_GWS/admin/reports/v1/activity/users/all/applications/admin/watch?eventName=CREATE_GROUP" \
-  -d '{"id":"e2e-channel","type":"web_hook","address":"http://host.docker.internal:8099/hook","token":"e2e-channel-token","payload":true}' > "$E2E_WORK/channel.json"
+jq -nc --arg token "$(cat "$E2E_WORK/callback-token")" \
+  '{id:"e2e-channel",type:"web_hook",address:"http://host.docker.internal:8099/hook",token:$token,payload:true}' |
+  gws -X POST "$E2E_GWS/admin/reports/v1/activity/users/all/applications/admin/watch?eventName=CREATE_GROUP" \
+    --data-binary @- > "$E2E_WORK/channel.json"
 gws -X POST "$E2E_GWS/admin/directory/v1/groups" \
   -d '{"email":"e2e-group@example.test","name":"E2E Group"}' > "$E2E_WORK/group.json"
 E2E_GROUP=$(jq -er .id "$E2E_WORK/group.json")
@@ -156,20 +162,39 @@ Save full Workspace state, restart both emulators, then compare it:
 ```sh
 gws "$E2E_GWS/_floci/state" | jq -S . > "$E2E_WORK/expected.json"
 dc stop --timeout 15 floci-gws floci-gcp
+for service in floci-gws floci-gcp; do
+  docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$(dc ps -a -q "$service")"
+done
 dc up -d --wait --wait-timeout 90 floci-gws floci-gcp
 gws "$E2E_GWS/_floci/state" | jq -S . > "$E2E_WORK/restarted.json"
 cmp "$E2E_WORK/expected.json" "$E2E_WORK/restarted.json"
 ```
 
+For the stop check, expect `exited 0 false` for floci-gws. floci-gcp can also exit with 143 after handling SIGTERM. Exit 137 indicates a kill.
+
 Repeat the independent membership, settings, security label, spreadsheet, chart, transfer, owner and suspended-user GET checks from steps 4–6. The source user must still be suspended. Publish and pull a fresh GCP message to verify the independent request path after restart (this does not assert GCP queue durability):
 
 ```sh
-gws -X POST "$E2E_GCP/v1/projects/e2e-project/topics/e2e-events:publish" -d '{"messages":[{"data":"ZTJl"}]}'
-gws -X POST "$E2E_GCP/v1/projects/e2e-project/subscriptions/e2e-events:pull" -d '{"maxMessages":1,"returnImmediately":true}' > "$E2E_WORK/pull.json"
-jq -e '.receivedMessages | length == 1 and .[0].message.data == "ZTJl"' "$E2E_WORK/pull.json"
-E2E_ACK=$(jq -er '.receivedMessages[0].ackId' "$E2E_WORK/pull.json")
-gws -X POST "$E2E_GCP/v1/projects/e2e-project/subscriptions/e2e-events:acknowledge" \
-  -d "{\"ackIds\":[\"$E2E_ACK\"]}"
+(
+  set -e
+  gws -X POST "$E2E_GCP/v1/projects/e2e-project/topics/e2e-events:publish" \
+    -d '{"messages":[{"data":"ZTJl"}]}' > "$E2E_WORK/publish.json"
+  E2E_MESSAGE=$(jq -er '.messageIds[0]' "$E2E_WORK/publish.json")
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    gws -X POST "$E2E_GCP/v1/projects/e2e-project/subscriptions/e2e-events:pull" \
+      -d '{"maxMessages":1,"returnImmediately":true}' > "$E2E_WORK/pull.json"
+    if E2E_ACK=$(jq -er --arg id "$E2E_MESSAGE" '
+      .receivedMessages[]? | select(.message.messageId == $id and .message.data == "ZTJl") | .ackId
+    ' "$E2E_WORK/pull.json"); then
+      gws -X POST "$E2E_GCP/v1/projects/e2e-project/subscriptions/e2e-events:acknowledge" \
+        -d "{\"ackIds\":[\"$E2E_ACK\"]}"
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "Published message not received: $E2E_MESSAGE" >&2
+  exit 1
+)
 ```
 
 Stop the callback helper with Ctrl-C. While it is offline, enqueue another notification and force-kill both emulators:
@@ -183,7 +208,7 @@ gws "$E2E_GWS/_floci/state" | jq -S . > "$E2E_WORK/restarted.json"
 cmp "$E2E_WORK/expected.json" "$E2E_WORK/restarted.json"
 ```
 
-Restart `python3 scripts/e2e-callback` in the second terminal. Expect the original channel's `CREATE_GROUP` message number `3`, with `GROUP_EMAIL=e2e-replay@example.test`. No new watch is registered. Repeat the Workspace GET checks and the GCP publish/pull/acknowledge check. Duplicate deliveries around acknowledgement are allowed; channel ID and message number identify the same delivery.
+Restart the callback helper with the same command, token, and log from step 1. Expect the original channel's `CREATE_GROUP` message number `3`, with `GROUP_EMAIL=e2e-replay@example.test`. No new watch is registered. Repeat the Workspace GET checks and the GCP publish/pull/acknowledge check. Duplicate deliveries around acknowledgement are allowed; channel ID and message number identify the same delivery.
 
 ## 10. Stop the watch, verify deletion, and clean up
 

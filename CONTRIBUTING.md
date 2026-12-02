@@ -1,6 +1,6 @@
 # Contributing to floci-gws
 
-This guide is adapted from floci-gcp's contributor guide for a Go-based Google Workspace emulator. The standalone Directory, Groups Settings, Reports, and Data Transfer slices exist. See [the plan](docs/PLAN.md) and [support matrices](docs/DIRECTORY_SUPPORT.md) for their current contracts.
+Use the [README](README.md) to start the emulator and find the service support matrices. Check the [implementation plan](docs/PLAN.md) when proposing an expansion of scope.
 
 ## Ways to contribute
 
@@ -12,24 +12,24 @@ Describe planned changes and their acceptance criteria in the relevant issue. Ne
 
 ## Getting started
 
-Initial setup requires Go 1.27.4 or later and Docker with Compose. The standalone container commands are in the README. Go 1.27.4 includes the standard-library security fix required by CI.
+For local source and container checks, install Go 1.27.4 or later and Docker with Compose. The Python verification scripts need Python 3.9 or later. The DWD and Chromium checks use Compose's `!override` syntax, available in Compose 2.24.4 and later. See the [README](README.md) for standalone startup and the [CI guide](docs/CI.md) for verification commands.
 
-The intended developer checks are:
+For Go server changes, run the following from the repository root:
 
 ```sh
 gofmt -w path/to/changed.go
 go mod verify
 go mod tidy -diff
-go test -race ./...
 go vet ./...
+go test -race -count=1 ./...
 docker build -t floci-gws:local .
 ```
 
 Run focused packages while developing, then the full relevant gates before a PR. Protocol changes need a black-box test using the official generated Go client. Event changes need a callback test that checks Reports activity or Directory watch delivery as applicable. Transfer changes need Drive and Calendar ownership readback. Joint-container changes need a Compose test with floci-gcp.
 
-For image changes, verify the distroless base is pinned by digest, the binary runs as a fixed non-root UID/GID, and the health check needs no shell. Run the Compose smoke test with a read-only root filesystem, dropped capabilities, and `no-new-privileges`; verify writable mounts and outbound HTTPS webhook delivery. Test startup under a rootless engine where available and report that result separately from non-root execution inside the container.
+For image changes, verify the distroless base is pinned by digest, the binary runs as a fixed non-root UID/GID, and the health check works without a shell. Check writable mounts and local webhook delivery under the hardened Compose settings. Test startup under a rootless engine where available and report that result separately from non-root execution inside the container.
 
-Complete milestone 1 with standalone floci-gws and local test credentials. Milestone 2 proves full application workflows, including persistent state and restart readback. Milestone 3 adds opt-in integration beside floci-gcp. The same Workspace workflow should pass in each. In the integrated mode, a disposable simulated app obtains a bearer through floci-gcp's service-account JWT bearer `/token` endpoint and configures official Workspace clients with that token source and explicit emulator endpoints. Check the exchange and transmitted bearer separately from authorization: floci-gcp's current opaque token does not prove Workspace scopes, delegated subject, or permissions.
+Run the [joint workflow](docs/JOINT_VERIFICATION.md) for changes to Workspace/GCP interoperability. Use the independent [DWD](docs/DWD_SUPPORT.md#verification) or [OIDC browser](docs/OIDC_SUPPORT.md#verification) gate when changing the corresponding authentication path. Keep disposable stacks isolated by project and image tag. Ask Docker to assign host ports and discover the bindings after startup. Preserve the primary test failure if diagnostics or teardown also fail.
 
 ## Commit and pull request conventions
 
@@ -48,7 +48,7 @@ The [CI workflow](docs/CI.md) runs on pull requests and pushes to `main`, with a
 
 ## Architecture and adding an API method
 
-Read [AGENTS.md](AGENTS.md) for the handler, service, and repository split. The initial targets are Directory v1, Groups Settings v1, Admin Reports v1, and Data Transfer v1. To add a method:
+HTTP handlers translate the wire request into service operations. The service owns state changes and relationship invariants. Storage code owns durability. Use this sequence to add a method:
 
 1. Identify the exact REST route and discovery version.
 2. Write the observable contract: request fields, query options, response fields, errors, pagination, and state transition.
@@ -69,7 +69,15 @@ Use the source for the specific API and version, in this order:
 | OAuth scopes and permissions | The method's official authorization reference |
 | Unspecified observable behavior | A controlled comparison against the live Workspace API, if a disposable test tenant is available |
 
-Search snippets, third-party articles, and another emulator are leads, not protocol authorities. Do not infer exact error text or reason values. When live verification is unavailable, document the limit and test the contract supported by official references and client behavior. Use synthetic identities and disposable resources in any live comparison.
+Verify reviewer findings against current code and upstream evidence. Search snippets, third-party articles, and other emulators can point to evidence. Use the official references, generated client, or observed live results to establish the contract. Document unknown error text and unverified transitions in the service support guide.
+
+### Running live probes
+
+Run live comparisons only with authorization for a disposable Workspace test tenant. Use synthetic identities. Track the IDs returned by the current run and verify the ID and expected identity before cleanup. Use a separate bounded cleanup context so an expired test deadline cannot prevent cleanup. Keep the primary failure visible if cleanup also fails.
+
+For absence checks, require the response documented or observed for the specific API method. If a probe receives a transport error or an unrelated authorization error, report the failure. Keep credentials, bearer tokens, and real customer data out of output and checked-in fixtures. The existing recorded-live test suites run locally without credentials. [Coverage and evidence](docs/COVERAGE.md)
+
+### Verifying API changes
 
 For SDK tests, configure endpoint and authentication for each generated service explicitly. Check base paths and media upload URLs. A passing raw HTTP request is insufficient proof that the generated client works.
 
@@ -81,16 +89,16 @@ For offboarding tests, use the Data Transfer client for both Drive and Calendar.
 
 When changing parent deletion, group membership, uniqueness, paging snapshots, or storage keys:
 
-1. State the invariant and list every operation that can change it.
-2. Serialize the check and mutation with all competing paths; define one lock order.
-3. Keep authoritative checks in the service, not in an unlocked HTTP precheck.
-4. Treat IDs and email-like keys as opaque. Prove any delimiter-based encoding unambiguous.
-5. Add deterministic interleaving tests for competing operations and verify both the response and stored state.
-6. For persistent schema changes, cover legacy data, migrations, interrupted writes, and restart behavior.
+1. State the invariant, list the operations that can change it, and define the lock order.
+2. Bound and read request bodies before shared locks. Keep authorization against mutable state, mutation, and commit serialized.
+3. Treat IDs and email-like keys as opaque. Prove that any delimiter-based encoding preserves them.
+4. Use deterministic interleaving tests and verify both the response and stored state.
+5. For persistent changes, test rollback, retry, and restart. For schema changes, also cover migration from older data. Check resource state, audit activity, and the outbox together.
+6. Keep outbound delivery outside the transaction. Apply webhook destination policy at connection time, disable redirects, and configure local callback exceptions explicitly.
 
 ## Testing policy
 
-New behavior needs tests that validate it. Fixes should have regression coverage when practical. Documentation, formatting, and low-risk internal changes may not need new tests, but existing checks should still pass once implemented. For a protocol change, prefer the official Go client and keep direct HTTP tests for invalid inputs the client cannot produce. Report what each test proves.
+New behavior needs tests that validate observable results. Use the official SDK for supported calls and raw HTTP for malformed inputs the client cannot express. A named CI suite must fail when zero tests run. For documentation-only changes, check paths, commands, and links against the repository. Use a representative before-and-after measurement when proposing a performance optimization. [Coverage and evidence](docs/COVERAGE.md)
 
 ## Security and conduct
 
