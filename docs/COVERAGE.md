@@ -9,7 +9,7 @@ Use this guide to find the test that answers your question. The [CI guide](CI.md
 | Will a failed write or restart preserve state? | The persistence, fixture validation, watch delivery, and restart tests in `internal/server`, plus the [joint container workflow](JOINT_VERIFICATION.md). |
 | Can my app sign in and call GCP? | The [OIDC browser check](OIDC_SUPPORT.md#verification) exercises account selection, callback, session, and Pub/Sub publish/readback. The joint SDK check also exercises Directory group lookup. |
 | Will delegated Workspace permissions be enforced? | The [DWD verification guide](DWD_SUPPORT.md#verification) covers method scopes, delegated subjects, administrator checks, grant revocation, and forced restart. |
-| Does the hardened image work in practice? | The [standalone workflow](STANDALONE_VERIFICATION.md) uses official Go clients from the host and a non-root app container. |
+| Does the hardened image work in practice? | The [standalone workflow](STANDALONE_VERIFICATION.md) uses official Go clients from the host and a non-root app container. [Container security](CONTAINER_SECURITY.md) lists each image, its runtime settings, and what they do not isolate. |
 
 ## Read the Go coverage report
 

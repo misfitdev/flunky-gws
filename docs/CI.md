@@ -10,6 +10,7 @@ Module cache keys follow the dependency manifests. Build cache keys also include
 |---|---|
 | Go quality and race | `gofmt`, `go mod verify`, `go mod tidy -diff`, `go vet`, build, uncached race test run, coverage artifact. |
 | Official Go client / directory | Directory group, member, user, alias, photo, org-unit, pagination, and error tests. |
+| Official Go client / directory-server | Directory tests through the full server handler: partial responses, nested org units, imported roots, email-only memberships, and user contract. |
 | Official Go client / groups-settings | Groups Settings lifecycle, permission mapping, validation, and field behavior. |
 | Official Go client / reports-and-watches | Reports activities/channels plus Directory user/alias watch delivery and negative cases. |
 | Official Go client / data-transfer | Drive/Calendar selection, status/failure, pagination, and ownership readback. |
@@ -28,7 +29,9 @@ Module cache keys follow the dependency manifests. Build cache keys also include
 
 Add official-client coverage and a named matrix entry when adding an API surface. A named suite fails when it runs zero tests. Combined Reports and recorded-live suites require a passing result from each required test family. The quality job runs all packages and publishes the Go statement coverage profile. [Coverage guide](COVERAGE.md)
 
-Run the local equivalents with Go 1.27.4 or later:
+## Local commands
+
+Run the local equivalents with Go 1.27.4 or later. [CONTRIBUTING](../CONTRIBUTING.md#checks-for-each-kind-of-change) lists which apply to each kind of change.
 
 ```sh
 gofmt -l cmd internal
@@ -36,11 +39,15 @@ go mod verify
 go mod tidy -diff
 go vet ./...
 go test -race -count=1 ./...
+go test ./cmd/... -run '^TestOfficial.*RecordedLive' -count=1
+docker build .
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
 ```
 
-The [standalone verification guide](STANDALONE_VERIFICATION.md) covers the host and app-container smoke checks. The hosted container job also checks forced stop and SQLite volume readback, then runs `python3 scripts/dwd-e2e` to verify delegated authorization, grant durability, and token behavior after restart. [DWD verification](DWD_SUPPORT.md#verification)
+`gofmt -l` must print nothing. Each command must exit 0.
+
+The [standalone verification guide](STANDALONE_VERIFICATION.md) covers the host and app-container smoke checks. The hosted container job also runs `python3 scripts/sqlite-restart-e2e`, which kills a disposable SQLite-backed container and reads the group back by its returned ID, then runs `python3 scripts/dwd-e2e` to verify delegated authorization, grant durability, and token behavior after restart. [DWD verification](DWD_SUPPORT.md#verification)
 
 Run `python3 scripts/e2e` for the [joint SDK check](JOINT_VERIFICATION.md). It starts an isolated floci-gws and floci-gcp stack, verifies Workspace readback, and tests clean and forced restarts. The same hosted job runs a separate [Chromium check](OIDC_SUPPORT.md#verification) for the application sign-in and Pub/Sub flow. Both use a digest-pinned floci-gcp image.
 

@@ -19,7 +19,7 @@ To keep Workspace state across restarts, use the persistence override:
 docker compose -f compose.yaml -f compose.persistence.yaml up -d --build --wait floci-gws
 ```
 
-The SQLite database and journal live in a named volume under `/state`. Keep that volume to retain state. The Compose image runs as a fixed non-root user with a read-only root filesystem, dropped capabilities, and privilege escalation disabled. [Persistence and recovery](docs/PERSISTENCE.md)
+The SQLite database and journal live in a named volume under `/state`. Keep that volume to retain state. The Compose image runs as a fixed non-root user with a read-only root filesystem, dropped capabilities, and privilege escalation disabled. [Persistence and recovery](docs/PERSISTENCE.md) · [Container security](docs/CONTAINER_SECURITY.md)
 
 ## Run Workspace and GCP side by side
 
@@ -35,7 +35,7 @@ If the joint stack's default ports are occupied, run `FLOCI_GWS_DEV_PORT=14590 F
 
 | What you are testing | How to configure it |
 | --- | --- |
-| Local Workspace API calls | Use the default `FLOCI_GWS_AUTH_MODE=local` on a private dev or test endpoint. |
+| Local Workspace API calls | Use `FLOCI_GWS_AUTH_MODE=local`, which the Compose files set, on a private dev or test endpoint. The binary requires this variable when run outside Compose and listens on `FLOCI_GWS_ADDR` (default `:4590`). In-memory state rolls back failed writes by default; see [memory-mode rollback cost](docs/PERSISTENCE.md#memory-mode-rollback-cost) before using large fixtures. |
 | An application's Google sign-in | Configure the local OIDC issuer and register the exact redirect URI. Seed an active Directory test account. Configure GCP SDK endpoints and backend credentials separately. [OIDC setup](docs/OIDC_SUPPORT.md) |
 | A service account acting on behalf of a Workspace user | Use `FLOCI_GWS_AUTH_MODE=enforcing` and register the service-account key and permitted scopes. [Domain-wide delegation setup](docs/DWD_SUPPORT.md) |
 

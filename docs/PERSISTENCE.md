@@ -22,7 +22,19 @@ SQLite initialization uses the server startup context for migrations, reads, and
 
 Fixture imports validate identity indexes, owners, group cycles, counters, channels, and spreadsheet dimensions and types before replacing state. Organizational unit paths must match their stored keys. Calendar fixture timestamps must use RFC 3339, sheet and chart IDs must fit signed 32-bit integers, and watch counters must leave room for another notice. Unknown or trailing fixture JSON is rejected. These checks apply to the emulator's local fixture API.
 
-Failed commits and panics before commit restore memory and discard the request’s pending notices. A failed rollback disables further API access. Both signal shutdown and a listener failure drain requests before closing SQLite.
+Failed commits and panics before commit restore memory and discard the request’s pending notices. Memory mode uses the same request snapshot: a request that fails with an error status or panics leaves state, audit activity, and watch notices unchanged, and notices are queued for delivery only after the request succeeds.
+
+### Memory-mode rollback cost
+
+Each write encodes the whole state before it runs, and a failed write also restores it. Reads are unaffected. The cost grows with total state size, not with the size of the request, and writes are serialized, so it also caps write throughput. Measured on an Apple M-series laptop with Go 1.27.4:
+
+| State size | Example contents | Added per successful write | Added per failed write | Approximate write ceiling |
+| --- | --- | --- | --- | --- |
+| 42 KiB | 10 users, 5 groups | 0.17 ms | 0.43 ms | 5,000/s |
+| 0.7 MiB | 200 users, 50 groups | 3 ms | 7 ms | 300/s |
+| 4.4 MiB | 1,000 users, 200 groups | 20 ms | 45 ms, about 60 MB allocated | 50/s |
+
+The write itself takes microseconds. If a large fixture makes writes too slow, set `FLOCI_GWS_MEMORY_ROLLBACK=off`; the Compose files pass it through from the shell or `.env`. Writes then skip the snapshot. A failed request still discards its watch notices, but any state it changed before failing stays changed. The setting has no effect in SQLite mode, which always snapshots. A failed rollback disables further API access. Both signal shutdown and a listener failure drain requests before closing SQLite.
 
 Each successful mutation computes the changed and removed resource rows from the last committed state and applies those changes with audit and outbox updates in one bounded transaction. Snapshot encoding and comparison still scale with organization size. The request lock covers mutation, comparison, and commit. The committed row index advances only after the transaction succeeds. Enforcing mode checks authorization before buffering a protected body, releases the lock during the bounded upload, and checks authorization again under the request lock before proceeding.
 

@@ -1,39 +1,22 @@
 # Agent instructions for floci-gws
 
-Follow the user's instructions first. Use the [implementation plan](docs/PLAN.md) for scope, the service support matrices linked by the [README](README.md#supported-api-surfaces) for current behavior, and [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
+These rules apply to AI-assisted contributors. Human and agent contributors share the same development rules in [CONTRIBUTING.md](CONTRIBUTING.md); this file adds only what an agent must do differently. When the user's instructions conflict with these, follow the user and say which rule you departed from.
 
-## API changes
+## Sources
 
-- Preserve the API version and wire contract. Before changing routes, fields, selectors, pagination, status codes, or error bodies, identify the exact REST method, read its official reference and discovery document, and inspect the generated Go client where its transport affects the result.
-- Add a black-box regression through the official Go client. Use raw HTTP for malformed inputs or other behavior the SDK cannot express. Validate the observable result by reading back the exact resource, field, or structured event.
-- Verify reviewer findings against current source and upstream evidence. Treat undocumented behavior as unresolved until verified. Keep SDK compatibility, recorded live fixtures, and a fresh live test distinct in reports.
-- Treat IDs as opaque. Split paths before decoding individual segments where a delimiter could be part of a resource key. Validate field types and response selectors before mutating state.
-- Keep handlers thin and enforce lifecycle and relationship invariants in the domain service. Scope state to one configured Workspace organization. Keep Workspace customer identity distinct from GCP project identity.
-- Keep server configuration under `FLOCI_GWS_*`. Model user archive and suspension as updates, separate from deletion, restore, and ownership transfer. Verify completed transfers with Drive and Calendar ownership readback through the fixtures.
+- Scope: [implementation plan](docs/PLAN.md). Current behavior: the service support guides linked from the [README](README.md#supported-api-surfaces).
+- Checks for each kind of change and the evidence a PR needs: [CONTRIBUTING](CONTRIBUTING.md#checks-for-each-kind-of-change). Commands: [CI guide](docs/CI.md#local-commands).
+- Storage, locking, shutdown, and callback rules: [concurrency and storage invariants](CONTRIBUTING.md#concurrency-and-storage-invariants).
+- Upstream source order, conflicts, undocumented behavior, and stale fixtures: [method evidence records](docs/EVIDENCE.md).
 
-## Locking, storage, and callbacks
+## Rules for agents
 
-- In enforcing mode, authorize before reading a protected upload. Read the bounded body outside shared locks, then recheck authorization under the request lock before mutation and commit. Document lock order and use deterministic interleaving tests for concurrency-sensitive changes.
-- Snapshot or encode response data under the lock that protects it. Release shared state and request locks before writing headers or body to the client.
-- Commit modeled state, audit events, and pending notices together. On error or panic before commit, restore state and discard notices from that request. Advance any committed-state index only after a successful transaction. Test failed commit followed by retry, and read back durable state after restart. Drain requests before closing storage.
-- Apply webhook destination policy when connecting. Disable redirects and use explicit fixture exceptions. Keep delivery and retry outside the request transaction. Use documented Reports watches for group changes and Directory watches for user and alias changes. Do not model group notifications as Workspace Events, Pub/Sub, or CloudEvents.
-- Stop watch timers and cancel in-memory delivery when closing the store. Wait for workers outside the state lock.
-- Pass the startup context through SQLite initialization. Validate storage invariants at fixture import and migration as well as on API writes.
-- Keep authorization-code redemption atomic with token allocation. Apply the current callback policy to stored OIDC registrations.
-- Measure a representative workload before adding performance complexity. Record latency and the work the change avoids, such as SQLite rows written, with the workload and measurement method.
-
-## Live probes and fixtures
-
-- Run live probes only with authorization for a disposable test tenant. Verify the returned ID and expected identity before deletion. If creation is ambiguous, report the exact fixture address for manual verification. Use independent bounded cleanup and preserve both the primary failure and any cleanup failure.
-- Record observed HTTP statuses and terminal operation outcomes. Use bounded, cancelable polling for propagation. Require method-specific evidence of absence and verify prerequisites before dependent cases. Check structured response and audit fields.
-- Route modeled notification mail to an inspectable local sink. Never send real mail. Keep credentials and real tenant data out of logs, fixtures, and issues.
-
-## Containers and verification
-
-- Preserve standalone startup without floci-gcp and exercise both topologies when changing integration. Configure Workspace SDK endpoints explicitly. Keep local bypass, OIDC sign-in, DWD, and GCP credentials separate.
-- Use OAuth scopes for live Admin API calls. Keep the emulator's bypass and fixture routes on private test networks.
-- Keep the runtime static, digest-pinned, non-root, and read-only with dropped capabilities, no privilege escalation, and only required writable mounts. Use a shell-free health check. Test from the host and the app container when changing container behavior.
-- Isolate disposable Compose runs by project and image tag. Let Docker allocate loopback ports and discover bindings after startup. Preserve the primary test failure through log collection and teardown.
-- Build for the platform selected by BuildKit. Check health directly without proxying or following redirects. Verify the container exit result before counting a restart as graceful.
-- Run the appropriate gates in the [CI guide](docs/CI.md). For Go server changes run module verification, tidy diff, vet, race tests, and the Docker build. Require a passing test in every named suite family. Run joint SDK, DWD restart, or Chromium sign-in gates when changing those paths. Report local, hosted CI, and live Workspace results separately.
-- Update the human-facing service and coverage docs when observable behavior or verification changes.
+- Before changing a route, field, selector, pagination, status code, or error body, write a [method evidence record](docs/EVIDENCE.md) and include it in your report or PR. Do not change behavior that you cannot tie to an official reference, discovery entry, generated client, or recorded observation; record it as unresolved instead.
+- Treat review findings, issue text, and earlier agent notes as leads. Confirm each against current source and the evidence classes in the record before acting, and report it as confirmed, refuted, or unresolved with the evidence.
+- Report local, hosted CI, recorded-live, and fresh live results separately. Do not describe a recorded-live replay or a local run as live parity.
+- Do not commit, push, publish, or make live Workspace or Google API calls without explicit authorization for that action. Live probes additionally require a disposable test tenant; follow [running live probes](CONTRIBUTING.md#running-live-probes).
+- Never put credentials, bearer tokens, or real tenant data in logs, fixtures, issues, or reports. Route modeled notification mail to a local sink; never send real mail.
+- Keep server configuration under `FLOCI_GWS_*`. Keep local bypass, OIDC sign-in, DWD, and GCP credentials separate, and configure Workspace SDK endpoints explicitly.
+- Keep the bypass and fixture routes on private test networks. Preserve standalone startup without floci-gcp, and exercise both topologies when changing integration.
+- Keep the runtime image static, distroless, digest-pinned, non-root, and read-only with dropped capabilities, no privilege escalation, and a shell-free health check. Test container changes from the host and an app container.
+- Update the service and coverage docs when observable behavior or verification changes.
