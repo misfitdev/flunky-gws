@@ -75,6 +75,8 @@ Verify reviewer findings against current code and upstream evidence. Search snip
 
 Run live comparisons only with authorization for a disposable Workspace test tenant. Use synthetic identities. Track the IDs returned by the current run and verify the ID and expected identity before cleanup. Use a separate bounded cleanup context so an expired test deadline cannot prevent cleanup. Keep the primary failure visible if cleanup also fails.
 
+If a create may have succeeded but returned no confirmed identity, report the exact fixture address for manual verification. Record the observed HTTP status and inspect the terminal outcome of any long-running operation. Check that fixture setup has propagated before using it as a prerequisite. Retry only expected transient responses within the probe deadline.
+
 For absence checks, require the response documented or observed for the specific API method. If a probe receives a transport error or an unrelated authorization error, report the failure. Keep credentials, bearer tokens, and real customer data out of output and checked-in fixtures. The existing recorded-live test suites run locally without credentials. [Coverage and evidence](docs/COVERAGE.md)
 
 ### Verifying API changes
@@ -90,7 +92,7 @@ For offboarding tests, use the Data Transfer client for both Drive and Calendar.
 When changing parent deletion, group membership, uniqueness, paging snapshots, or storage keys:
 
 1. State the invariant, list the operations that can change it, and define the lock order.
-2. Bound and read request bodies before shared locks. Keep authorization against mutable state, mutation, and commit serialized.
+2. In enforcing mode, authorize protected uploads before reading the bounded body. Read outside shared locks, then recheck authorization under the request lock before mutation and commit.
 3. Treat IDs and email-like keys as opaque. Prove that any delimiter-based encoding preserves them.
 4. Use deterministic interleaving tests and verify both the response and stored state.
 5. For persistent changes, test rollback, retry, and restart. For schema changes, also cover migration from older data. Check resource state, audit activity, and the outbox together.

@@ -28,6 +28,8 @@ For a broader local view, add `-coverpkg=./...` to the test command. This attrib
 
 Use statement coverage to find code paths that need assertions. Check behavior with a regression test that would fail before the fix. For a stateful operation, read back the affected state after success and after an expected failure. For rollback or durability changes, include a retry or restart as appropriate. For an event, match the fixture identity and the precise headers, event name, and structured parameters.
 
+Match a Pub/Sub pull to the message ID returned by that publish. In watch tests, distinguish a new notification from a retry by its channel ID and message number. Use the container exit result to distinguish graceful restart from forced termination.
+
 ## Report what was verified
 
 - **Local Go tests** cover the named cases and Go race instrumentation.

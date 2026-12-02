@@ -53,11 +53,15 @@ The token endpoint accepts form-encoded `urn:ietf:params:oauth:grant-type:jwt-be
 
 The response contains an opaque bearer and its one-hour lifetime. On each request floci-gws verifies the bearer from its issuing process, resolves the current subject by immutable Directory ID, confirms the subject is still active and has the same primary address, and checks the current role and the token's scopes. A revoked or materially changed grant invalidates all its outstanding tokens. Repeating an equivalent grant PUT leaves the tokens usable. Access tokens live only in memory. A restart clears them, while SQLite preserves grants independently of the portable Workspace snapshot. Memory mode clears grants too.
 
+The emulator caps active tokens at 512 per grant and 4,096 total. Repeated exchanges of a valid assertion can issue distinct bearers. A bearer presented while its subject is inactive is removed. If the subject becomes active again before the token is checked, an otherwise valid bearer may still work. Live Google behavior for assertion reuse and reactivation remains unverified.
+
 Workspace requests return HTTP 401 with a Bearer challenge for missing, invalid, revoked, or expired credentials. They return HTTP 403 for insufficient scopes or Workspace privileges. Unsupported methods remain unsupported. Settings, audit, and pending webhook delivery are unchanged by a denied mutation.
 
 ### Request ordering
 
 The Workspace request lock covers token exchange, scope and role checks, API execution, fixture replacement, and durable commits. Grant replacement and revocation use the same lock. Directory lookups take the Directory read lock while holding the request lock. SQLite writes complete before the in-memory grant or Workspace response is published. A request admitted before a revoke can finish first. Once the revoke returns, subsequent requests using its bearer fail before the Workspace mutation or outbox code runs.
+
+Protected uploads are authorized before their bodies are read. The server releases the lock during the bounded upload and rechecks authorization under the request lock before executing the operation.
 
 ## Workspace method and scope matrix
 
