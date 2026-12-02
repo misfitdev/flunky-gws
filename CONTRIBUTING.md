@@ -56,7 +56,7 @@ docs: clarify Workspace customer isolation
 
 Keep PRs focused. Link related issues and list the API methods changed. Report evidence as described in [evidence in the pull request](#evidence-in-the-pull-request). Do not add AI tool `Co-Authored-By` trailers; human contributors own attribution.
 
-The [CI workflow](docs/CI.md) runs on pull requests and pushes to `main`, with a weekly vulnerability scan. It has named official-client suites, a full race gate, portable Go tests, and a hardened standalone container workflow. CI uses no live Workspace credentials. The repository is private, and the current GitHub plan does not permit branch protection or rulesets, so checks run but cannot yet be required for merges. There is no automated release workflow. Do not copy floci-gcp's Java build, release schedule, or image tags into this repository.
+The [CI workflow](docs/CI.md) runs on pull requests and pushes to `main`, with a weekly vulnerability scan. It has named official-client suites, a full race gate, portable Go tests, and a hardened standalone container workflow. CI uses no live Workspace credentials. Tagged container images, provenance, and GitHub Pages are covered by the [release guide](docs/RELEASE.md).
 
 ## Architecture and adding an API method
 

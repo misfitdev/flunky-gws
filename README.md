@@ -64,6 +64,10 @@ Configure the app to discover the issuer at `http://127.0.0.1:4590`. Use matchin
 
 The service guides list supported methods and limits. Use the [API compatibility audit](docs/API_PARITY_AUDIT.md) and [coverage guide](docs/COVERAGE.md) to check the evidence behind compatibility claims.
 
+## Container releases
+
+See [releases](https://github.com/misfitdev/flunky-gws/releases) for versioned Linux containers and their digests. The [release guide](docs/RELEASE.md) shows how to verify provenance and run a published image.
+
 ## Verify or contribute
 
 Run `go run ./cmd/standalone-smoke` against the default standalone stack with Go 1.27.4 or later. Run `python3 scripts/e2e` with Docker Compose for the disposable joint SDK workflow. The [CI guide](docs/CI.md) lists the full set of checks and local commands. See [CONTRIBUTING.md](CONTRIBUTING.md) for development and review, and [the implementation plan](docs/PLAN.md) for project scope.

@@ -1,4 +1,4 @@
-# CI for the private repository
+# Continuous integration
 
 The [GitHub Actions workflow](../.github/workflows/ci.yml) runs for pull requests, pushes to `main`, merge queues, and manual dispatch. The weekly schedule runs the dependency and workflow security job. CI uses pinned actions, read-only repository permissions, and checkout without persisted credentials. It runs without live Google Workspace credentials or writes.
 
@@ -51,4 +51,4 @@ The [standalone verification guide](STANDALONE_VERIFICATION.md) covers the host 
 
 Run `python3 scripts/e2e` for the [joint SDK check](JOINT_VERIFICATION.md). It starts an isolated floci-gws and floci-gcp stack, verifies Workspace readback, and tests clean and forced restarts. The same hosted job runs a separate [Chromium check](OIDC_SUPPORT.md#verification) for the application sign-in and Pub/Sub flow. Both use a digest-pinned floci-gcp image.
 
-The private repository's current GitHub plan does not allow branch protection or rulesets. Use the workflow result for the commit being reviewed to verify hosted CI. Release and image publication are outside this workflow.
+Use the workflow result for the commit being reviewed to verify hosted CI. The [release guide](RELEASE.md) covers the separate Release and GitHub Pages workflows.
