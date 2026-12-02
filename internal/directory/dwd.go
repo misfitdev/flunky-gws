@@ -72,8 +72,10 @@ func (d *Directory) DeleteDWDGrant(ctx context.Context, clientID string) error {
 // ServeDWDAdminFixture seeds a Workspace administrator on the private emulator
 // control surface. It is protected by the same admin credential as state import.
 func (d *Directory) ServeDWDAdminFixture(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.respondLocked(w, r, d.serveDWDAdminFixtureLocked)
+}
+
+func (d *Directory) serveDWDAdminFixtureLocked(w http.ResponseWriter, r *http.Request) {
 	created, err := d.createUserLocked(r)
 	if err != nil {
 		writeError(w, err)

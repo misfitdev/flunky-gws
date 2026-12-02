@@ -1,34 +1,51 @@
-// Package callback validates URLs used for local emulator callbacks.
 package callback
 
 import (
-	"net"
+	"net/netip"
 	"net/url"
-	"os"
+	"strconv"
 	"strings"
 )
 
+// Allowed validates redirect and callback URL syntax. Webhook delivery also
+// validates the destination address before opening a connection.
 func Allowed(target *url.URL) bool {
-	if target == nil || target.Hostname() == "" || target.User != nil || target.Fragment != "" {
+	if !ValidAuthority(target) || target.User != nil || target.Fragment != "" {
 		return false
 	}
-	if target.Scheme == "https" {
+	switch target.Scheme {
+	case "https":
 		return true
-	}
-	if target.Scheme != "http" {
+	case "http":
+		host := target.Hostname()
+		ip, _ := netip.ParseAddr(host)
+		return hostName(host) == "localhost" || ip.Unmap().IsLoopback() || configuredHost(host)
+	default:
 		return false
 	}
-	host := strings.ToLower(strings.TrimSuffix(target.Hostname(), "."))
-	if host == "localhost" {
-		return true
+}
+
+// ValidAuthority checks the host and optional port of an already parsed URL.
+func ValidAuthority(target *url.URL) bool {
+	if target == nil || hostName(target.Hostname()) == "" || strings.HasSuffix(target.Host, ":") {
+		return false
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return true
-	}
-	for _, allowed := range strings.Split(os.Getenv("FLOCI_GWS_HTTP_CALLBACK_HOSTS"), ",") {
-		if host == strings.ToLower(strings.TrimSpace(allowed)) {
-			return true
+	host := target.Hostname()
+	if strings.HasPrefix(target.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() {
+			return false
 		}
+	} else if strings.ContainsAny(host, ":[]") {
+		return false
 	}
-	return false
+	if raw := target.Port(); raw != "" {
+		port, err := strconv.ParseUint(raw, 10, 16)
+		return err == nil && port != 0
+	}
+	return true
+}
+
+func hostName(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 }

@@ -24,3 +24,39 @@ func FuzzA1RangeParsing(f *testing.F) {
 		}
 	})
 }
+
+func TestSheetsColumnMajorRejectsWideRaggedInputBeforeWriting(t *testing.T) {
+	columns := make([]any, 1024)
+	for i := range columns {
+		columns[i] = []any{}
+	}
+	column := make([]any, 2048)
+	column[len(column)-1] = "out of range"
+	columns[len(columns)-1] = column
+	lines, width, err := inputValues(columns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tab := &sheetTab{rows: 1000, cols: 26, grid: [][]any{{"keep"}}}
+	area := a1Range{tab: tab, endRow: 1000, endCol: 26}
+	if _, err := area.update(lines, width, true); err == nil {
+		t.Fatal("oversized column-major input accepted")
+	}
+	if len(tab.grid) != 1 || len(tab.grid[0]) != 1 || tab.grid[0][0] != "keep" {
+		t.Fatalf("rejected update changed grid: %v", tab.grid)
+	}
+}
+
+func TestSheetsSparseColumnReadPreservesHoles(t *testing.T) {
+	grid := make([][]any, 4096)
+	grid[0] = make([]any, 1024)
+	grid[0][1023] = "far column"
+	grid[4095] = []any{"late row"}
+	tab := &sheetTab{title: "Sparse", rows: len(grid), cols: len(grid[0]), grid: grid}
+	area := a1Range{tab: tab, endRow: tab.rows, endCol: tab.cols}
+	values, ok := area.valueRange("COLUMNS", "UNFORMATTED_VALUE")["values"].([][]any)
+	if !ok || len(values) != 1024 || len(values[0]) != 4096 || len(values[1023]) != 1 || len(values[512]) != 0 ||
+		values[0][0] != "" || values[0][4095] != "late row" || values[1023][0] != "far column" {
+		t.Fatal("unexpected sparse column-major response")
+	}
+}

@@ -69,6 +69,10 @@ func (d *Directory) insertGroup(r *http.Request) (any, int, error) {
 	if str(body, "name") == "" {
 		return nil, 0, bad("Invalid Input: groupName")
 	}
+	description, hasDescription := body["description"].(string)
+	if utf8.RuneCountInString(description) > 4096 {
+		return nil, 0, bad("group description exceeds 4096 characters")
+	}
 	if _, exists := d.emails[address]; exists {
 		return nil, 0, conflict("Entity already exists.")
 	}
@@ -78,7 +82,7 @@ func (d *Directory) insertGroup(r *http.Request) (any, int, error) {
 		"kind": "admin#directory#group", "etag": etag(id, d.next),
 		"directMembersCount": "0", "aliases": []string{}, "adminCreated": true,
 	}
-	if description, ok := body["description"].(string); ok {
+	if hasDescription {
 		data["description"] = description
 	}
 	if external, ok := body["externalIds"].([]any); ok {
@@ -212,31 +216,30 @@ func (d *Directory) listGroups(r *http.Request) (any, int, error) {
 	if orderBy := q.Get("orderBy"); orderBy != "" && orderBy != "email" {
 		return nil, 0, bad("invalid orderBy")
 	}
+	var user *record
 	var domain string
 	var err error
-	if q.Get("customer") == "" && q.Get("domain") == "" && q.Get("userKey") != "" {
-		var user *record
-		user, err = d.lookup("user", q.Get("userKey"))
-		if err == nil {
-			domain = user.domain
+	if key := q.Get("userKey"); key != "" {
+		user, err = d.lookup("user", key)
+		if err != nil {
+			return nil, 0, err
 		}
+	}
+	if q.Get("customer") == "" && q.Get("domain") == "" && user != nil {
+		domain = user.domain
 	} else {
 		domain, err = d.tenant(q, "groups")
-	}
-	if err != nil {
-		return nil, 0, err
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	items := make([]object, 0)
 	for _, group := range d.groups {
 		if group.domain != domain {
 			continue
 		}
-		if key := q.Get("userKey"); key != "" {
-			member, err := d.lookup("user", key)
-			if err != nil {
-				return nil, 0, err
-			}
-			if _, ok := group.members[str(member.data, "id")]; !ok {
+		if user != nil {
+			if _, ok := group.members[str(user.data, "id")]; !ok {
 				continue
 			}
 		}
@@ -289,8 +292,15 @@ func matchesQuery(data object, query string) bool {
 	if !ok {
 		return false
 	}
-	value = strings.Trim(value, "'\"")
+	value = unquoteQuery(value)
 	return strings.Contains(strings.ToLower(str(data, key)), strings.ToLower(value))
+}
+
+func unquoteQuery(value string) string {
+	if len(value) >= 2 && (value[0] == '\'' || value[0] == '"') && value[0] == value[len(value)-1] {
+		return value[1 : len(value)-1]
+	}
+	return value
 }
 
 func (d *Directory) refreshCount(group *record) {

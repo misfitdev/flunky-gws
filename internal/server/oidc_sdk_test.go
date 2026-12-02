@@ -193,6 +193,21 @@ func TestOIDCStandardClient(t *testing.T) {
 	if err != nil || info.Subject != idToken.Subject || info.Email != oidcEmail || !info.EmailVerified {
 		t.Fatalf("unexpected userinfo: %+v (%v)", info, err)
 	}
+	if _, err := dir.Users.Patch(user.Id, &directory.User{Name: &directory.UserName{
+		GivenName: "Renamed", FamilyName: "User",
+	}}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	info, err = provider.UserInfo(t.Context(), oauth2.StaticTokenSource(token))
+	var profile struct {
+		Name string
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := info.Claims(&profile); err != nil || profile.Name != "Local User" {
+		t.Fatalf("existing UserInfo token profile: %+v (%v)", profile, err)
+	}
 	if status, _, body := oidcRequest(t, http.MethodGet, test.URL+"/v1/userinfo", nil, "", raw); status != http.StatusUnauthorized {
 		t.Fatalf("userinfo accepted ID token: HTTP %d %s", status, body)
 	}
@@ -404,5 +419,48 @@ func TestOIDCIsOptIn(t *testing.T) {
 	server.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("disabled issuer returned HTTP %d", w.Code)
+	}
+}
+
+func TestOIDCPersistedCallbackRespectsCurrentPolicy(t *testing.T) {
+	const remote = "http://app.example.test:8080/callback"
+	const loopback = oidcCallback
+	t.Setenv("FLOCI_GWS_HTTP_CALLBACK_HOSTS", "app.example.test")
+	path := filepath.Join(t.TempDir(), "callbacks.db")
+	test := newOIDCTestServer(t, path)
+	dir, _, config := test.setup(t)
+	oidcUser(t, dir, oidcEmail, false)
+	registration, err := json.Marshal(emulator.ClientRegistration{
+		ID: "policy-client", Secret: "fixture-test-secret", RedirectURIs: []string{remote, loopback},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := oidcRequest(t, http.MethodPost, test.URL+"/_floci/fixtures/oidc/clients",
+		strings.NewReader(string(registration)), "application/json", "")
+	if status != http.StatusCreated {
+		t.Fatalf("register: HTTP %d %s", status, body)
+	}
+	config.ClientID = "policy-client"
+	config.RedirectURL = remote
+	auth := config.AuthCodeURL("fixture-state", oauth2.SetAuthURLParam("login_hint", oidcEmail))
+	status, headers, body := oidcRequest(t, http.MethodGet, auth, nil, "", "")
+	location, err := url.Parse(headers.Get("Location"))
+	if err != nil || status != http.StatusSeeOther || location.Host != "app.example.test:8080" || location.Query().Get("code") == "" {
+		t.Fatalf("configured host was not allowed: HTTP %d %s (%v)", status, body, err)
+	}
+	if err := test.closeDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLOCI_GWS_HTTP_CALLBACK_HOSTS", "")
+	test.open(t, path)
+	status, headers, body = oidcRequest(t, http.MethodGet, auth, nil, "", "")
+	if status != http.StatusBadRequest || headers.Get("Location") != "" {
+		t.Fatalf("removed callback was still usable: HTTP %d %s", status, body)
+	}
+	config.RedirectURL = loopback
+	auth = config.AuthCodeURL("fixture-state", oauth2.SetAuthURLParam("login_hint", oidcEmail))
+	if code := oidcRedirect(t, http.MethodGet, auth, nil).Get("code"); code == "" {
+		t.Fatal("still-allowed callback failed after reopen")
 	}
 }

@@ -12,8 +12,10 @@ const securityLabel = "cloudidentity.googleapis.com/groups.security"
 // ServeCloudIdentityHTTP implements Cloud Identity v1 group lookup/get and the
 // documented display_name, description, and labels patch masks.
 func (d *Directory) ServeCloudIdentityHTTP(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.respondLocked(w, r, d.serveCloudIdentityLocked)
+}
+
+func (d *Directory) serveCloudIdentityLocked(w http.ResponseWriter, r *http.Request) {
 	var result any
 	status := http.StatusOK
 	var err error
@@ -30,11 +32,12 @@ func (d *Directory) ServeCloudIdentityHTTP(w http.ResponseWriter, r *http.Reques
 		}
 		// EntityKey.id is an email address for a Google-managed group. A
 		// Directory resource ID is not an interchangeable lookup key.
-		if _, _, emailErr := email(key); emailErr != nil {
+		address, _, emailErr := email(key)
+		if emailErr != nil {
 			err = cloudIdentityInvalid("Error(1002): Entity Id must be a valid email address when namespace is not specified.", "group_key.id", true)
 			break
 		}
-		group, lookupErr := d.lookup("group", key)
+		group, lookupErr := d.lookup("group", address)
 		err = lookupErr
 		if lookupErr != nil {
 			err = cloudIdentityDenied(key)

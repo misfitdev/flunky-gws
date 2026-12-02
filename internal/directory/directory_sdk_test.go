@@ -254,12 +254,31 @@ func TestOfficialClientSearchProjectionAndIsolation(t *testing.T) {
 func TestOfficialClientAliasesPhotosAndOrgUnits(t *testing.T) {
 	api, done := client(t)
 	defer done()
-	unit, err := api.Orgunits.Insert("C-example.test", &admin.OrgUnit{Name: "Engineering", ParentOrgUnitPath: "/"}).Do()
+	const customer = "C-example.test"
+	units, err := api.Orgunits.List(customer).Type("allIncludingParent").Do()
+	if err != nil || len(units.OrganizationUnits) != 1 || units.OrganizationUnits[0].OrgUnitPath != "/" {
+		t.Fatalf("root OU on empty hierarchy: %#v (%v)", units, err)
+	}
+	rootID := units.OrganizationUnits[0].OrgUnitId
+	root, err := api.Orgunits.Get(customer, rootID).Do()
+	if err != nil || root.OrgUnitPath != "/" {
+		t.Fatalf("root OU by ID: %#v (%v)", root, err)
+	}
+	unit, err := api.Orgunits.Insert(customer, &admin.OrgUnit{Name: "Engineering", ParentOrgUnitId: rootID}).Do()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if unit.OrgUnitPath != "/Engineering" {
 		t.Fatalf("org unit: %#v", unit)
+	}
+	units, err = api.Orgunits.List(customer).OrgUnitPath(rootID).Type("allIncludingParent").Do()
+	if err != nil || len(units.OrganizationUnits) != 2 || units.OrganizationUnits[0].OrgUnitId != rootID ||
+		units.OrganizationUnits[1].OrgUnitId != unit.OrgUnitId {
+		t.Fatalf("root OU subtree: %#v (%v)", units, err)
+	}
+	units, err = api.Orgunits.List(customer).OrgUnitPath(unit.OrgUnitId).Type("allIncludingParent").Do()
+	if err != nil || len(units.OrganizationUnits) != 1 || units.OrganizationUnits[0].OrgUnitId != unit.OrgUnitId {
+		t.Fatalf("OU subtree selected by ID: %#v (%v)", units, err)
 	}
 	user, err := api.Users.Insert(&admin.User{
 		PrimaryEmail: "grace@example.test", Name: &admin.UserName{GivenName: "Grace", FamilyName: "Hopper"},
@@ -373,6 +392,62 @@ func TestOfficialClientAdminAndGuestMethods(t *testing.T) {
 	}
 	if !guest.IsGuestUser || guest.GuestAccountInfo.PrimaryGuestEmail != "guest@outside.test" {
 		t.Fatalf("guest: %#v", guest)
+	}
+	_, err = api.Users.Patch(guest.Id, &admin.User{PrimaryEmail: "renamed@example.test"}).Do()
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
+		t.Fatalf("guest rename: %v", err)
+	}
+	got, err = api.Users.Get(guest.Id).Do()
+	if err != nil || got.PrimaryEmail != guest.PrimaryEmail || len(got.Aliases) != 0 {
+		t.Fatalf("guest changed after rejected rename: %#v (%v)", got, err)
+	}
+}
+
+func TestOfficialClientDirectoryWriteAndQueryValidation(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	badRequest := func(err error) {
+		t.Helper()
+		var apiErr *googleapi.Error
+		if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400, got %v", err)
+		}
+	}
+	group := &admin.Group{Email: "quotes@example.test", Name: `"Sales"`, Description: strings.Repeat("é", 4097)}
+	_, err := api.Groups.Insert(group).Do()
+	badRequest(err)
+	group.Description = strings.Repeat("é", 4096)
+	if _, err := api.Groups.Insert(group).Do(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Groups.Insert(&admin.Group{Email: "plain@example.test", Name: "Sales"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := api.Groups.List().Domain("example.test").Query(`name:'"Sales"'`).Do()
+	if err != nil || len(groups.Groups) != 1 || groups.Groups[0].Email != group.Email {
+		t.Fatalf("quoted search: %#v (%v)", groups, err)
+	}
+	user, err := api.Users.Insert(&admin.User{PrimaryEmail: "hash@example.test", Password: "test-only",
+		Name: &admin.UserName{GivenName: "Original", FamilyName: "User"}}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Users.Patch(user.Id, &admin.User{HashFunction: "crypt", Name: &admin.UserName{GivenName: "Changed"}}).Do()
+	badRequest(err)
+	got, err := api.Users.Get(user.Id).Do()
+	if err != nil || got.Name.GivenName != "Original" {
+		t.Fatalf("user changed after rejected update: %#v (%v)", got, err)
+	}
+	_, err = api.Users.List().Domain("example.test").Query("isSuspended=true'").Do()
+	badRequest(err)
+}
+
+func TestDirectDirectoryHandlerRejectsEscapedRoutePrefixSegment(t *testing.T) {
+	w := httptest.NewRecorder()
+	directory.New().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/directory/v1%2Fignored/groups?domain=example.test", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("non-v1 escaped segment returned HTTP %d: %s", w.Code, w.Body)
 	}
 }
 

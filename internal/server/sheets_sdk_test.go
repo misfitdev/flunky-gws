@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/misfitdev/floci-gws/internal/server"
@@ -13,6 +15,129 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/api/sheets/v4"
 )
+
+func TestOfficialSheetsCreateReservesExplicitSheetIDs(t *testing.T) {
+	api, done := sheetsClient(t)
+	defer done()
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{Sheets: []*sheets.Sheet{
+		{Properties: &sheets.SheetProperties{Title: "Auto"}},
+		{Properties: &sheets.SheetProperties{Title: "Explicit", ForceSendFields: []string{"SheetId"}}},
+		{Properties: &sheets.SheetProperties{Title: "Second auto"}},
+	}}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := api.Spreadsheets.Get(created.SpreadsheetId).Do()
+	if err != nil || len(got.Sheets) != 3 {
+		t.Fatalf("readback: %#v (%v)", got, err)
+	}
+	ids := map[int64]bool{}
+	for i, title := range []string{"Auto", "Explicit", "Second auto"} {
+		props := got.Sheets[i].Properties
+		if props.Title != title || ids[props.SheetId] || (props.SheetId == 0) != (i == 1) {
+			t.Fatalf("unexpected sheet %d: %+v", i, props)
+		}
+		ids[props.SheetId] = true
+	}
+}
+
+func TestOfficialSheetsBatchResponseRangesValidation(t *testing.T) {
+	api, done := sheetsClient(t)
+	defer done()
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := api.Spreadsheets.BatchUpdate(created.SpreadsheetId, &sheets.BatchUpdateSpreadsheetRequest{
+		IncludeSpreadsheetInResponse: true, ResponseRanges: []string{}, ForceSendFields: []string{"ResponseRanges"},
+	}).Do()
+	if err != nil || result.UpdatedSpreadsheet == nil || result.UpdatedSpreadsheet.SpreadsheetId != created.SpreadsheetId {
+		t.Fatalf("empty response ranges: %#v (%v)", result, err)
+	}
+	_, err = api.Spreadsheets.BatchUpdate(created.SpreadsheetId, &sheets.BatchUpdateSpreadsheetRequest{
+		IncludeSpreadsheetInResponse: true, ResponseRanges: []string{"Sheet1!A1"},
+	}).Do()
+	wantErrorCode(t, err, http.StatusNotImplemented)
+}
+
+func TestOfficialSheetsSparseGridReadbackPreservesRowPositions(t *testing.T) {
+	api, done := sheetsClient(t)
+	defer done()
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Spreadsheets.Values.Update(created.SpreadsheetId, "Sheet1!B1000",
+		&sheets.ValueRange{Values: [][]any{{"last"}}}).ValueInputOption("RAW").Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := api.Spreadsheets.Get(created.SpreadsheetId).IncludeGridData(true).Do()
+	if err != nil || len(got.Sheets[0].Data) != 1 {
+		t.Fatalf("grid readback: %#v (%v)", got, err)
+	}
+	grid := got.Sheets[0].Data[0]
+	if grid.StartRow != 0 || grid.StartColumn != 0 || len(grid.RowData) != 1000 ||
+		len(grid.RowData[998].Values) != 0 || grid.RowData[999].Values[1].EffectiveValue.StringValue == nil ||
+		*grid.RowData[999].Values[1].EffectiveValue.StringValue != "last" {
+		t.Fatal("sparse grid response changed row or column positions")
+	}
+}
+
+func TestSheetsMalformedChartRequests(t *testing.T) {
+	srv := httptest.NewServer(server.Handler())
+	defer srv.Close()
+	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const labels = `"labels":{"sourceRange":{"sources":[{"endRowIndex":1,"endColumnIndex":1}]}}`
+	for _, test := range []struct {
+		name, body string
+		code       int
+	}{
+		{"misspelled spec", `"spec":{"orgChrt":{}},"position":{"newSheet":true}`, 400},
+		{"non-object orgChart", `"spec":{"orgChart":[]},"position":{"newSheet":true}`, 400},
+		{"unsupported type", `"spec":{"pieChart":{}},"position":{"newSheet":true}`, 501},
+		{"misspelled node size", `"spec":{"orgChart":{"nodeSzie":"SMALL",` + labels + `}},"position":{"newSheet":true}`, 400},
+		{"unsupported node color", `"spec":{"orgChart":{"nodeColorStyle":{},` + labels + `}},"position":{"newSheet":true}`, 501},
+		{"malformed source", `"spec":{"orgChart":{"labels":{"sourceRange":[]}}},"position":{"newSheet":true}`, 400},
+		{"misspelled position", `"spec":{"orgChart":{` + labels + `}},"position":{"newSheeet":true}`, 400},
+		{"unsupported position", `"spec":{"orgChart":{` + labels + `}},"position":{"sheetId":0}`, 501},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := `{"requests":[{"addChart":{"chart":{` + test.body + `}}}]}`
+			res, err := srv.Client().Post(srv.URL+"/v4/spreadsheets/"+created.SpreadsheetId+":batchUpdate",
+				"application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != test.code {
+				t.Fatalf("status %d, want %d", res.StatusCode, test.code)
+			}
+		})
+	}
+	for _, ranges := range []string{`"Sheet1!A1"`, `[5]`} {
+		res, err := srv.Client().Post(srv.URL+"/v4/spreadsheets/"+created.SpreadsheetId+":batchUpdate",
+			"application/json", strings.NewReader(`{"responseRanges":`+ranges+`}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("responseRanges %s returned %d", ranges, res.StatusCode)
+		}
+	}
+	got, err := api.Spreadsheets.Get(created.SpreadsheetId).Do()
+	if err != nil || len(got.Sheets) != 1 {
+		t.Fatalf("rejected charts changed state: %#v (%v)", got, err)
+	}
+}
 
 func TestOfficialSheetsRejectedCreatePreservesState(t *testing.T) {
 	handler, err := server.HandlerForOrganization("example.test")
@@ -106,6 +231,78 @@ func TestOfficialSheetsOrgChartWorkflow(t *testing.T) {
 
 func chartSource(sheetID, column int64) *sheets.ChartData {
 	return &sheets.ChartData{SourceRange: &sheets.ChartSourceRange{Sources: []*sheets.GridRange{{SheetId: sheetID, StartRowIndex: 1, EndRowIndex: 500, StartColumnIndex: column, EndColumnIndex: column + 1}}}}
+}
+
+func TestOfficialSheetsHorizontalOrgChart(t *testing.T) {
+	api, done := sheetsClient(t)
+	defer done()
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.SpreadsheetId
+	values := &sheets.ValueRange{Values: [][]any{
+		{"Ada", nil, "Lee", "Ada"},
+		{"", nil, "Ada"},
+		{"CEO", nil, "Engineer"},
+	}}
+	if _, err := api.Spreadsheets.Values.Update(id, "Sheet1!A1:D3", values).ValueInputOption("RAW").Do(); err != nil {
+		t.Fatal(err)
+	}
+	source := func(ranges ...*sheets.GridRange) *sheets.ChartData {
+		return &sheets.ChartData{SourceRange: &sheets.ChartSourceRange{Sources: ranges}}
+	}
+	row := func(index, endColumn int64) *sheets.GridRange {
+		return &sheets.GridRange{StartRowIndex: index, EndRowIndex: index + 1, EndColumnIndex: endColumn}
+	}
+	splitRow := func(index int64) *sheets.ChartData {
+		second := row(index, 3)
+		second.StartColumnIndex = 1
+		return source(row(index, 1), second)
+	}
+	labels, parents, tooltips := splitRow(0), splitRow(1), splitRow(2)
+	addChart := func(labelData *sheets.ChartData) *sheets.Request {
+		return &sheets.Request{AddChart: &sheets.AddChartRequest{Chart: &sheets.EmbeddedChart{
+			Spec: &sheets.ChartSpec{OrgChart: &sheets.OrgChartSpec{
+				Labels: labelData, ParentLabels: parents, Tooltips: tooltips,
+			}},
+			Position: &sheets.EmbeddedObjectPosition{NewSheet: true},
+		}}}
+	}
+	if _, err := api.Spreadsheets.BatchUpdate(id, &sheets.BatchUpdateSpreadsheetRequest{
+		Requests: []*sheets.Request{addChart(labels)},
+	}).Do(); err != nil {
+		t.Fatalf("add horizontal chart: %v", err)
+	}
+	read, err := api.Spreadsheets.Get(id).Do()
+	if err != nil || len(read.Sheets) != 2 || len(read.Sheets[1].Charts) != 1 {
+		t.Fatalf("read horizontal chart: %#v %v", read, err)
+	}
+	chart := read.Sheets[1].Charts[0].Spec.OrgChart
+	if chart == nil || !reflect.DeepEqual(chart.Labels, labels) ||
+		!reflect.DeepEqual(chart.ParentLabels, parents) || !reflect.DeepEqual(chart.Tooltips, tooltips) {
+		t.Fatalf("unexpected chart sources: %+v", chart)
+	}
+
+	for _, test := range []struct {
+		name   string
+		labels *sheets.ChartData
+	}{
+		{"duplicate in later column", source(row(0, 4))},
+		{"rectangle", source(&sheets.GridRange{EndRowIndex: 2, EndColumnIndex: 3})},
+		{"mixed orientations", source(row(0, 3), &sheets.GridRange{StartRowIndex: 1, EndRowIndex: 3, EndColumnIndex: 1})},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := api.Spreadsheets.BatchUpdate(id, &sheets.BatchUpdateSpreadsheetRequest{
+				Requests: []*sheets.Request{addChart(labels), addChart(test.labels)},
+			}).Do()
+			wantErrorCode(t, err, 400)
+			read, err := api.Spreadsheets.Get(id).Do()
+			if err != nil || len(read.Sheets) != 2 {
+				t.Fatalf("rejected batch changed state: %#v %v", read, err)
+			}
+		})
+	}
 }
 
 func sheetsClient(t *testing.T) (*sheets.Service, func()) {

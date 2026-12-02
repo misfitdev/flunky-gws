@@ -33,17 +33,32 @@ func (d *Directory) orgUnitsRoute(r *http.Request, path []string) (any, int, err
 			return d.listOrgUnits(r, customerID)
 		}
 	}
-	unitPath := cleanOrgPath(strings.Join(path[2:], "/"))
+	key := strings.Join(path[2:], "/")
+	unitPath := cleanOrgPath(key)
+	if !strings.HasPrefix(key, "/") {
+		if byID := d.orgPathForID(customerID, key); byID != "" {
+			unitPath = byID
+		}
+	}
 	unit := d.orgUnits[customerID][unitPath]
 	if unit == nil {
+		if unitPath == "/" && r.Method == http.MethodGet {
+			return rootOrgUnit(customerID, d.rootOrgUnitID(customerID)), http.StatusOK, nil
+		}
 		return nil, 0, missing("organizational unit not found")
 	}
 	switch r.Method {
 	case http.MethodGet:
 		return clone(unit.data), 200, nil
 	case http.MethodPut, http.MethodPatch:
+		if unitPath == "/" {
+			return nil, 0, bad("the root organizational unit cannot be changed")
+		}
 		return d.changeOrgUnit(r, customerID, unitPath, unit)
 	case http.MethodDelete:
+		if unitPath == "/" {
+			return nil, 0, bad("the root organizational unit cannot be deleted")
+		}
 		return d.deleteOrgUnit(customerID, unitPath)
 	}
 	return nil, 0, missing("route not found")
@@ -71,9 +86,12 @@ func (d *Directory) insertOrgUnit(r *http.Request, customerID string) (any, int,
 	if name == "" || strings.Contains(name, "/") {
 		return nil, 0, bad("invalid organizational unit name")
 	}
-	parent := cleanOrgPath(str(body, "parentOrgUnitPath"))
-	if parent != "/" && d.orgUnits[customerID][parent] == nil {
-		return nil, 0, bad("parent organizational unit not found")
+	if err := validateOrgFields(body); err != nil {
+		return nil, 0, err
+	}
+	parent, err := d.resolveOrgParent(customerID, body, "/")
+	if err != nil {
+		return nil, 0, err
 	}
 	path := strings.TrimRight(parent, "/") + "/" + name
 	if d.orgUnits[customerID][path] != nil {
@@ -85,7 +103,7 @@ func (d *Directory) insertOrgUnit(r *http.Request, customerID string) (any, int,
 		"name": name, "parentOrgUnitPath": parent, "etag": etag(id, d.next),
 	}
 	for _, key := range []string{"description", "blockInheritance"} {
-		if v, ok := body[key]; ok {
+		if v := body[key]; v != nil {
 			data[key] = v
 		}
 	}
@@ -99,7 +117,13 @@ func (d *Directory) insertOrgUnit(r *http.Request, customerID string) (any, int,
 
 func (d *Directory) listOrgUnits(r *http.Request, customerID string) (any, int, error) {
 	q := r.URL.Query()
-	parent := cleanOrgPath(q.Get("orgUnitPath"))
+	key := q.Get("orgUnitPath")
+	parent := cleanOrgPath(key)
+	if !strings.HasPrefix(key, "/") {
+		if byID := d.orgPathForID(customerID, key); byID != "" {
+			parent = byID
+		}
+	}
 	if parent != "/" && d.orgUnits[customerID][parent] == nil {
 		return nil, 0, missing("organizational unit not found")
 	}
@@ -111,6 +135,9 @@ func (d *Directory) listOrgUnits(r *http.Request, customerID string) (any, int, 
 		return nil, 0, bad("invalid type")
 	}
 	items := make([]object, 0)
+	if mode == "allIncludingParent" && parent == "/" && d.orgUnits[customerID][parent] == nil {
+		items = append(items, rootOrgUnit(customerID, d.rootOrgUnitID(customerID)))
+	}
 	for path, unit := range d.orgUnits[customerID] {
 		if path == parent {
 			if mode == "allIncludingParent" {
@@ -143,19 +170,15 @@ func (d *Directory) changeOrgUnit(r *http.Request, customerID, path string, unit
 			return nil, 0, bad("invalid organizational unit name")
 		}
 	}
-	parent := str(unit.data, "parentOrgUnitPath")
-	if raw, ok := body["parentOrgUnitPath"]; ok {
-		value, valid := raw.(string)
-		if !valid {
-			return nil, 0, bad("invalid parentOrgUnitPath")
-		}
-		parent = cleanOrgPath(value)
-		if parent != "/" && d.orgUnits[customerID][parent] == nil {
-			return nil, 0, bad("parent organizational unit not found")
-		}
-		if parent == path || strings.HasPrefix(parent, path+"/") {
-			return nil, 0, bad("organizational unit cycle")
-		}
+	if err := validateOrgFields(body); err != nil {
+		return nil, 0, err
+	}
+	parent, err := d.resolveOrgParent(customerID, body, str(unit.data, "parentOrgUnitPath"))
+	if err != nil {
+		return nil, 0, err
+	}
+	if parent == path || strings.HasPrefix(parent, path+"/") {
+		return nil, 0, bad("organizational unit cycle")
 	}
 	newPath := strings.TrimRight(parent, "/") + "/" + name
 	if newPath != path && d.orgUnits[customerID][newPath] != nil {
@@ -197,12 +220,14 @@ func (d *Directory) changeOrgUnit(r *http.Request, customerID, path string, unit
 			child.data["orgUnitPath"] = next
 			oldParent := str(child.data, "parentOrgUnitPath")
 			child.data["parentOrgUnitPath"] = newPath + strings.TrimPrefix(oldParent, path)
+			child.data["etag"] = etag(str(child.data, "orgUnitId"), d.idRevision())
 		}
 		for _, user := range d.users {
 			if user.customer == customerID {
-				old := str(user.data, "orgUnitPath")
+				old := cleanOrgPath(str(user.data, "orgUnitPath"))
 				if old == path || strings.HasPrefix(old, path+"/") {
 					user.data["orgUnitPath"] = newPath + strings.TrimPrefix(old, path)
+					user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
 				}
 			}
 		}
@@ -217,10 +242,97 @@ func (d *Directory) deleteOrgUnit(customerID, path string) (any, int, error) {
 		}
 	}
 	for _, user := range d.users {
-		if user.customer == customerID && str(user.data, "orgUnitPath") == path && !user.deleted {
+		if user.customer == customerID && cleanOrgPath(str(user.data, "orgUnitPath")) == path && !user.deleted {
 			return nil, 0, bad("organizational unit contains users")
 		}
 	}
-	delete(d.orgUnits[customerID], path)
+	units := d.orgUnits[customerID]
+	var rootID string
+	if units["/"] == nil && strings.HasPrefix(str(units[path].data, "orgUnitId"), "id:root:"+customerID) {
+		rootID = d.rootOrgUnitID(customerID)
+	}
+	delete(units, path)
+	if rootID != "" && d.rootOrgUnitID(customerID) != rootID {
+		// Persist the previously visible root identity with the deletion.
+		units["/"] = &record{data: rootOrgUnit(customerID, rootID), customer: customerID}
+	}
 	return nil, 204, nil
+}
+
+func (d *Directory) orgPathForID(customerID, id string) string {
+	for path, unit := range d.orgUnits[customerID] {
+		if str(unit.data, "orgUnitId") == id {
+			return path
+		}
+	}
+	if id != "" && id == d.rootOrgUnitID(customerID) {
+		return "/"
+	}
+	return ""
+}
+
+// The top-level OU is usually derived without changing the state.
+func rootOrgUnit(customerID, id string) object {
+	return object{"kind": "admin#directory#orgUnit", "orgUnitId": id, "orgUnitPath": "/",
+		"name": strings.TrimPrefix(customerID, "C-"), "etag": etag(id, 0)}
+}
+
+func (d *Directory) rootOrgUnitID(customerID string) string {
+	if root := d.orgUnits[customerID]["/"]; root != nil {
+		return str(root.data, "orgUnitId")
+	}
+	id := "id:root:" + customerID
+	// Legacy fixtures may contain opaque IDs. Give a stored unit precedence
+	// over a synthetic ID and reserve the next available ID for this root.
+	used := make(map[string]bool)
+	for _, unit := range d.orgUnits[customerID] {
+		value := str(unit.data, "orgUnitId")
+		if strings.HasPrefix(value, id) {
+			used[value] = true
+		}
+	}
+	for used[id] {
+		id += ":root"
+	}
+	return id
+}
+
+func (d *Directory) resolveOrgParent(customerID string, body object, parent string) (string, error) {
+	rawPath, pathSet := body["parentOrgUnitPath"]
+	if pathSet {
+		path, ok := rawPath.(string)
+		if !ok {
+			return "", bad("invalid parentOrgUnitPath")
+		}
+		parent = cleanOrgPath(path)
+	}
+	if rawID, ok := body["parentOrgUnitId"]; ok {
+		id, valid := rawID.(string)
+		if !valid || id == "" {
+			return "", bad("invalid parentOrgUnitId")
+		}
+		path := d.orgPathForID(customerID, id)
+		if path == "" || pathSet && parent != path {
+			return "", bad("parentOrgUnitId does not identify the selected parent")
+		}
+		parent = path
+	}
+	if parent != "/" && d.orgUnits[customerID][parent] == nil {
+		return "", bad("parent organizational unit not found")
+	}
+	return parent, nil
+}
+
+func validateOrgFields(body object) error {
+	if description := body["description"]; description != nil {
+		if _, ok := description.(string); !ok {
+			return bad("invalid description")
+		}
+	}
+	if blockInheritance := body["blockInheritance"]; blockInheritance != nil {
+		if _, ok := blockInheritance.(bool); !ok {
+			return bad("invalid blockInheritance")
+		}
+	}
+	return nil
 }

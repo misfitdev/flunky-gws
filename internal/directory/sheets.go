@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 )
@@ -107,8 +108,10 @@ func (s *sheetTab) UnmarshalJSON(raw []byte) error {
 
 // ServeSheetsHTTP implements the Sheets v4 methods used by a chart workflow.
 func (d *Directory) ServeSheetsHTTP(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.respondLocked(w, r, d.serveSheetsLocked)
+}
+
+func (d *Directory) serveSheetsLocked(w http.ResponseWriter, r *http.Request) {
 	if err := validateSheetsQuery(r); err != nil {
 		writeServiceError(w, err)
 		return
@@ -183,7 +186,9 @@ func (d *Directory) createSpreadsheet(r *http.Request) (any, int, error) {
 	if len(requested) == 0 {
 		requested = []any{object{"properties": object{"title": "Sheet1"}}}
 	}
+	var totalCells int64
 	seen := make(map[string]bool)
+	usedIDs := make(map[int64]bool)
 	for _, raw := range requested {
 		entry, ok := raw.(map[string]any)
 		if !ok {
@@ -214,18 +219,17 @@ func (d *Directory) createSpreadsheet(r *http.Request) (any, int, error) {
 			return nil, 0, bad("duplicate sheet title")
 		}
 		seen[strings.ToLower(name)] = true
-		tabID := sheet.nextTabID
+		tabID := int64(-1)
 		if raw, ok := props["sheetId"]; ok {
 			var valid bool
 			tabID, valid = integer(raw)
 			if !valid || tabID < 0 {
 				return nil, 0, bad("invalid sheetId")
 			}
-		}
-		for _, tab := range sheet.tabs {
-			if tab.id == tabID {
+			if usedIDs[tabID] {
 				return nil, 0, bad("duplicate sheetId")
 			}
+			usedIDs[tabID] = true
 		}
 		if kind := str(props, "sheetType"); kind != "" && kind != "GRID" {
 			return nil, 0, unsupported("creating non-grid sheets is not implemented")
@@ -254,18 +258,48 @@ func (d *Directory) createSpreadsheet(r *http.Request) (any, int, error) {
 				}
 			}
 		}
-		if rows < 1 || cols < 1 || cols > 18278 || rows > 10000000/cols {
+		if rows < 1 || cols < 1 || cols > 18278 || rows > (10000000-totalCells)/cols {
 			return nil, 0, bad("invalid spreadsheet grid dimensions")
 		}
+		totalCells += rows * cols
 		if _, ok := entry["data"]; ok {
 			return nil, 0, unsupported("spreadsheet create grid data is not implemented")
 		}
 		sheet.tabs = append(sheet.tabs, &sheetTab{id: tabID, title: name, rows: int(rows), cols: int(cols)})
-		sheet.nextTabID = max(sheet.nextTabID, tabID+1)
+	}
+	for _, tab := range sheet.tabs {
+		if tab.id < 0 {
+			tab.id = availableID(sheet.nextTabID, func(id int64) bool { return usedIDs[id] })
+			usedIDs[tab.id] = true
+		}
+		sheet.nextTabID = max(sheet.nextTabID, tab.id+1)
 	}
 	sheet.id = d.id()
 	d.spreadsheets[sheet.id] = sheet
 	return sheet.response(), http.StatusOK, nil
+}
+
+func (s *spreadsheetRecord) availableTabID() int64 {
+	return availableID(s.nextTabID, func(id int64) bool {
+		for _, tab := range s.tabs {
+			if tab.id == id {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func availableID(candidate int64, used func(int64) bool) int64 {
+	for {
+		if candidate > math.MaxInt32 {
+			candidate = 0
+		}
+		if !used(candidate) {
+			return candidate
+		}
+		candidate++
+	}
 }
 
 func (s *spreadsheetRecord) response() object {

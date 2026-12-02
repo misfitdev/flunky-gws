@@ -16,20 +16,25 @@ import (
 	"sync"
 	"time"
 
+	"github.com/misfitdev/floci-gws/internal/callback"
+
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
 const (
-	discoveryPath = "/.well-known/openid-configuration"
-	authorizePath = "/o/oauth2/v2/auth"
-	tokenPath     = "/token"
-	jwksPath      = "/oauth2/v3/certs"
-	userInfoPath  = "/v1/userinfo"
-	clientPath    = "/_floci/fixtures/oidc/clients"
-	codeTTL       = time.Minute
-	tokenTTL      = time.Hour
-	maxInFlight   = 4096
+	discoveryPath     = "/.well-known/openid-configuration"
+	authorizePath     = "/o/oauth2/v2/auth"
+	tokenPath         = "/token"
+	jwksPath          = "/oauth2/v3/certs"
+	userInfoPath      = "/v1/userinfo"
+	clientPath        = "/_floci/fixtures/oidc/clients"
+	codeTTL           = time.Minute
+	tokenTTL          = time.Hour
+	maxInFlight       = 4096
+	maxCodesPerClient = 512
+	maxAuthQuery      = 8 << 10
+	maxTokenForm      = 16 << 10
 )
 
 type Server struct {
@@ -38,11 +43,13 @@ type Server struct {
 	signer jose.Signer
 	jwks   jose.JSONWebKeySet
 
+	registrationMu    sync.Mutex // serializes fixture client snapshot writes
 	mu                sync.Mutex
 	configuredClients map[string]client // immutable after startup
 	fixtureClients    map[string]client
 	codes             map[string]authorizationCode
 	accessTokens      map[string]accessToken
+	exchanging        int // reserved access-token slots, protected by mu
 }
 
 type authorizationCode struct {
@@ -64,7 +71,7 @@ type accessToken struct {
 
 func New(ctx context.Context, store Store, issuer string, clients []ClientRegistration) (*Server, error) {
 	u, err := url.Parse(issuer)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.ForceQuery ||
+	if err != nil || !callback.ValidAuthority(u) || u.User != nil || u.Path != "" || u.ForceQuery ||
 		strings.ContainsAny(issuer, "?#") || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("OIDC issuer must be an HTTP(S) origin without a trailing slash")
 	}
@@ -132,8 +139,12 @@ func (s *Server) Wrap(workspace http.Handler) http.Handler {
 	mux.HandleFunc("POST "+userInfoPath, s.userInfo)
 	mux.HandleFunc("POST "+clientPath, s.registerClient)
 	// Keep method errors on OIDC paths within this mux.
-	for _, path := range []string{discoveryPath, jwksPath, authorizePath, tokenPath, userInfoPath, clientPath} {
+	for path, allowed := range map[string]string{
+		discoveryPath: "GET, HEAD", jwksPath: "GET, HEAD", authorizePath: "GET, POST",
+		tokenPath: "POST", userInfoPath: "GET, HEAD, POST", clientPath: "POST",
+	} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Allow", allowed)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		})
 	}

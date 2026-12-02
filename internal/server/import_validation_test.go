@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/misfitdev/floci-gws/internal/server"
 	directory "google.golang.org/api/admin/directory/v1"
@@ -83,6 +84,22 @@ func TestPersistentRejectsCorruptImportsWithoutChangingState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unit, err := dir.Orgunits.Insert("my_customer", &directory.OrgUnit{Name: "Engineering", ParentOrgUnitPath: "/"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := dir.Users.Insert(&directory.User{PrimaryEmail: "calendar-owner@example.test", Password: "test-only",
+		Name: &directory.UserName{GivenName: "Calendar", FamilyName: "Owner"}}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := fixtureRequest(t, http.MethodPost, srv.URL+"/_floci/fixtures/calendar/events", map[string]any{
+		"ownerUserId": user.Id, "startTime": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		"private": false, "primaryCalendar": true, "hasGuestOrResource": true,
+	})
+	spreadsheet := func(s map[string]any) map[string]any {
+		return s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)
+	}
 	response, err := http.Get(srv.URL + "/_floci/state")
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +134,29 @@ func TestPersistentRejectsCorruptImportsWithoutChangingState(t *testing.T) {
 		{"invalid grid size", func(s map[string]any) {
 			tab := s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)["tabs"].([]any)[0].(map[string]any)
 			tab["rowCount"] = 0
+		}},
+		{"unusable sheet ID", func(s map[string]any) {
+			sheet := spreadsheet(s)
+			sheet["tabs"].([]any)[0].(map[string]any)["id"] = 2147483648
+			sheet["nextTabId"] = 2147483649
+		}},
+		{"unusable chart ID", func(s map[string]any) {
+			sheet := spreadsheet(s)
+			sheet["tabs"].([]any)[0].(map[string]any)["charts"] = []any{map[string]any{"chartId": 2147483648}}
+			sheet["nextChartId"] = 2147483649
+		}},
+		{"OU path mismatch", func(s map[string]any) {
+			units := s["orgUnits"].(map[string]any)["C-example.test"].(map[string]any)
+			units[unit.OrgUnitPath].(map[string]any)["data"].(map[string]any)["orgUnitPath"] = "/Different"
+		}},
+		{"invalid calendar time", func(s map[string]any) {
+			s["calendarEvents"].(map[string]any)[event["id"].(string)].(map[string]any)["startTime"] = "invalid"
+		}},
+		{"exhausted watch sequence", func(s map[string]any) {
+			s["watches"] = map[string]any{"exhausted": map[string]any{
+				"channel": map[string]any{"id": "exhausted", "address": "http://127.0.0.1/hook"},
+				"kind":    "reports", "sequence": json.Number("9223372036854775807"),
+			}}
 		}},
 		{"invalid watch", func(s map[string]any) {
 			s["watches"] = map[string]any{"bad": map[string]any{"channel": map[string]any{"id": "bad", "address": "file:///tmp/not-a-callback"}, "kind": "reports"}}
@@ -183,4 +223,68 @@ func TestPersistentEmptyOrganizationalUnitReadDoesNotPreventSeed(t *testing.T) {
 	if response.StatusCode != 200 {
 		t.Fatalf("read-only empty list prevented seeding: %d", response.StatusCode)
 	}
+}
+
+func TestOfficialDirectoryImportedRootIsReadOnly(t *testing.T) {
+	srv, stop := openPersistentTestServer(t, filepath.Join(t.TempDir(), "root.db"), "example.test")
+	defer stop()
+	fixtureRequest(t, http.MethodPost, srv.URL+"/_floci/state", map[string]any{
+		"version": 1, "organization": "example.test", "primary": "example.test",
+		"orgUnits": map[string]any{"C-example.test": map[string]any{"/": map[string]any{
+			"customer": "C-example.test",
+			"data":     map[string]any{"orgUnitId": "id:legacy-root", "orgUnitPath": "/", "name": "Root"},
+		}}},
+	})
+	api, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Orgunits.Patch("my_customer", "id:legacy-root", &directory.OrgUnit{Name: "Moved"}).Do()
+	wantErrorCode(t, err, http.StatusBadRequest)
+	wantErrorCode(t, api.Orgunits.Delete("my_customer", "id:legacy-root").Do(), http.StatusBadRequest)
+	got, err := api.Orgunits.Get("my_customer", "id:legacy-root").Do()
+	if err != nil || got.OrgUnitPath != "/" || got.Name != "Root" {
+		t.Fatalf("root changed after rejected operations: %#v (%v)", got, err)
+	}
+}
+
+func TestOfficialDirectoryRootIDSurvivesLegacyCollisionRemoval(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "root.db")
+	srv, stop := openPersistentTestServer(t, path, "example.test")
+	defer func() { stop() }()
+	const legacyID = "id:root:C-example.test"
+	fixtureRequest(t, http.MethodPost, srv.URL+"/_floci/state", map[string]any{
+		"version": 1, "organization": "example.test", "primary": "example.test",
+		"orgUnits": map[string]any{"C-example.test": map[string]any{"/Legacy": map[string]any{
+			"customer": "C-example.test",
+			"data":     map[string]any{"orgUnitId": legacyID, "orgUnitPath": "/Legacy", "name": "Legacy"},
+		}}},
+	})
+	client := func() *directory.Service {
+		t.Helper()
+		api, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return api
+	}
+	api := client()
+	before, err := api.Orgunits.List("my_customer").Type("allIncludingParent").Do()
+	if err != nil || len(before.OrganizationUnits) != 2 || before.OrganizationUnits[0].OrgUnitPath != "/" ||
+		before.OrganizationUnits[0].OrgUnitId == legacyID {
+		t.Fatalf("root with collision: %#v (%v)", before, err)
+	}
+	rootID := before.OrganizationUnits[0].OrgUnitId
+	if err := api.Orgunits.Delete("my_customer", legacyID).Do(); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	srv, stop = openPersistentTestServer(t, path, "example.test")
+	api = client()
+	got, err := api.Orgunits.Get("my_customer", rootID).Do()
+	if err != nil || got.OrgUnitPath != "/" || got.OrgUnitId != rootID {
+		t.Fatalf("root after restart: %#v (%v)", got, err)
+	}
+	_, err = api.Orgunits.Get("my_customer", legacyID).Do()
+	wantErrorCode(t, err, http.StatusNotFound)
 }

@@ -14,7 +14,7 @@ func TestExpiredCodeAndAccessToken(t *testing.T) {
 		codes:        map[string]authorizationCode{"expired": {expires: now}},
 		accessTokens: map[string]accessToken{"expired": {expires: now}},
 	}
-	if _, ok := server.consumeCode(url.Values{"code": {"expired"}}, "", now); ok {
+	if _, problem := server.beginExchange(url.Values{"code": {"expired"}}, ""); problem != "invalid_grant" {
 		t.Fatal("expired code was accepted")
 	}
 	if _, exists := server.codes["expired"]; exists {

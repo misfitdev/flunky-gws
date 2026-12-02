@@ -13,13 +13,16 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/misfitdev/floci-gws/internal/callback"
 )
 
 const (
-	grantType = "urn:ietf:params:oauth:grant-type:jwt-bearer"
-	grantPath = "/_floci/dwd/grants/"
-	tokenTTL  = time.Hour
-	maxTokens = 4096
+	grantType         = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	grantPath         = "/_floci/dwd/grants/"
+	tokenTTL          = time.Hour
+	maxTokens         = 4096
+	maxTokensPerGrant = 512
 )
 
 type Config struct {
@@ -63,7 +66,7 @@ type accessToken struct {
 
 func New(ctx context.Context, store Store, config Config) (*Authority, error) {
 	u, err := url.Parse(config.TokenURL)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "/token" || strings.ContainsAny(config.TokenURL, "?#") ||
+	if err != nil || !callback.ValidAuthority(u) || u.User != nil || u.Path != "/token" || strings.ContainsAny(config.TokenURL, "?#") ||
 		(u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("DWD token URL must be an HTTP(S) URL ending in /token without query or fragment")
 	}
@@ -102,9 +105,6 @@ func (a *Authority) Authorize(w http.ResponseWriter, r *http.Request) bool {
 	if fixturePath(path) {
 		return a.requireAdmin(w, r)
 	}
-	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && path == "/healthz" {
-		return true
-	}
 	if !workspacePath(path) {
 		apiError(w, http.StatusNotFound, "NOT_FOUND", "notFound", "Workspace route not found")
 		return false
@@ -122,7 +122,7 @@ func (a *Authority) Authorize(w http.ResponseWriter, r *http.Request) bool {
 		bearerError(w, http.StatusUnauthorized, "Delegated subject is unavailable")
 		return false
 	}
-	rule, ok := policyFor(r.Method, path)
+	rule, ok := policyFor(r.Method, r.URL.EscapedPath())
 	if !ok {
 		apiError(w, http.StatusNotImplemented, "UNIMPLEMENTED", "notImplemented", "This Workspace method is not implemented")
 		return false
@@ -148,11 +148,30 @@ func (a *Authority) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (a *Authority) issue(subject Subject, clientID string, scopes []string, now time.Time) (string, bool) {
-	if len(a.tokens) >= maxTokens {
-		prune := func(_ [32]byte, token accessToken) bool { return !now.Before(token.Expires) }
-		maps.DeleteFunc(a.tokens, prune)
+	used := 0
+	for _, token := range a.tokens {
+		if token.ClientID == clientID {
+			used++
+		}
 	}
-	if len(a.tokens) >= maxTokens {
+	if len(a.tokens) >= maxTokens || used >= maxTokensPerGrant {
+		used = 0
+		for hash, token := range a.tokens {
+			if !now.Before(token.Expires) {
+				delete(a.tokens, hash)
+				continue
+			}
+			current, active := a.store.DWDSubject(token.SubjectID)
+			if !active || current.Email != token.PrimaryEmail {
+				delete(a.tokens, hash)
+				continue
+			}
+			if token.ClientID == clientID {
+				used++
+			}
+		}
+	}
+	if len(a.tokens) >= maxTokens || used >= maxTokensPerGrant {
 		return "", false
 	}
 	bearer := "fgws-dwd-" + rand.Text() + rand.Text()
@@ -169,19 +188,18 @@ func (a *Authority) revoke(clientID string) {
 // Wrap adds the JWT grant and private grant control routes. Existing OIDC code
 // exchange stays on the same token endpoint when sign-in is also configured.
 func (a *Authority) Wrap(other http.Handler, serialize func(http.Handler) http.Handler, oidc bool) http.Handler {
-	grants := serialize(http.HandlerFunc(a.manageGrant))
 	exchange := serialize(http.HandlerFunc(a.exchange))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == strings.TrimSuffix(grantPath, "/") || strings.HasPrefix(r.URL.Path, grantPath):
-			grants.ServeHTTP(w, r)
+			a.manageGrant(w, r, serialize)
 		case r.URL.Path == "/_floci/fixtures/oidc/clients" && oidc:
 			if a.requireAdmin(w, r) {
 				other.ServeHTTP(w, r)
 			}
 		case r.URL.Path == "/token" && r.Method == http.MethodPost:
 			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-			if err := r.ParseForm(); err != nil || len(r.PostForm["grant_type"]) != 1 {
+			if err := r.ParseForm(); err != nil || len(r.PostForm["grant_type"]) != 1 || r.PostForm.Get("grant_type") == "" {
 				oauthError(w, http.StatusBadRequest, "invalid_request")
 				return
 			}

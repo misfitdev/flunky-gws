@@ -5,9 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -23,6 +25,58 @@ import (
 	"google.golang.org/api/sheets/v4"
 	_ "modernc.org/sqlite"
 )
+
+func TestSQLiteOpenHonorsCanceledStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "canceled.db")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, closeStore, err := server.Open(ctx, "example.test", path, server.OIDCConfig{})
+	if closeStore != nil {
+		t.Cleanup(func() { _ = closeStore() })
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("opening with canceled context: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled startup touched database: %v", err)
+	}
+}
+
+func TestSQLiteOpenDeadlineWhileDatabaseIsBusy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "busy.db")
+	_, closeStore, err := server.Open(t.Context(), "example.test", path, server.OIDCConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closeStore(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	writer, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer writer.ExecContext(t.Context(), "ROLLBACK")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, closeStore, err = server.Open(ctx, "example.test", path, server.OIDCConfig{})
+	if closeStore != nil {
+		_ = closeStore()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) >= 2*time.Second {
+		t.Fatalf("busy startup exceeded its budget: %v after %v", err, time.Since(start))
+	}
+}
 
 func openPersistentTestServer(t *testing.T, path, domain string) (*httptest.Server, func()) {
 	t.Helper()

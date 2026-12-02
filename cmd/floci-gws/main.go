@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -94,36 +96,66 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	slog.Info("listening", "addr", addr, "auth_mode", modeAuth)
+	return serveHTTP(ctx, srv, srv.ListenAndServe)
+}
+
+// Both cancellation and a listener failure drain requests before the caller
+// can close the backing store.
+func serveHTTP(ctx context.Context, srv *http.Server, serve func() error) error {
+	var admission sync.Mutex
+	var active sync.WaitGroup
+	handler := srv.Handler
+	accepting := true
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		admission.Lock()
+		if !accepting {
+			admission.Unlock()
+			http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		active.Add(1)
+		admission.Unlock()
+		defer active.Done()
+		handler.ServeHTTP(w, r)
+	})
+	served := make(chan struct{})
+	drained := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-served:
+		}
+		admission.Lock()
+		accepting = false
+		admission.Unlock()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			slog.Error("graceful shutdown failed", "error", err)
+		err := srv.Shutdown(shutdownCtx)
+		if err != nil {
+			err = errors.Join(err, srv.Close())
 		}
+		active.Wait()
+		drained <- err
 	}()
-	slog.Info("listening", "addr", addr, "auth_mode", modeAuth)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	serveErr := serve()
+	close(served)
+	if errors.Is(serveErr, http.ErrServerClosed) && ctx.Err() != nil {
+		serveErr = nil
 	}
-	return nil
+	return errors.Join(serveErr, <-drained)
 }
 
 func checkHealth() error {
-	client := &http.Client{Timeout: 2 * time.Second}
-	addr := os.Getenv("FLOCI_GWS_ADDR")
-	if addr == "" {
-		addr = ":4590"
-	}
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("invalid FLOCI_GWS_ADDR: %w", err)
-	}
-	request, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil)
+	target, err := healthURL(os.Getenv("FLOCI_GWS_ADDR"))
 	if err != nil {
 		return err
 	}
-	response, err := client.Do(request)
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Get(target)
 	if err != nil {
 		return err
 	}
@@ -132,4 +164,22 @@ func checkHealth() error {
 		return fmt.Errorf("health check returned %s", response.Status)
 	}
 	return nil
+}
+
+func healthURL(addr string) (string, error) {
+	if addr == "" {
+		addr = ":4590"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid FLOCI_GWS_ADDR: %w", err)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	target := url.URL{Scheme: "http", Host: net.JoinHostPort(host, port), Path: "/healthz"}
+	return target.String(), nil
 }

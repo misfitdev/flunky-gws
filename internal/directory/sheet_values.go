@@ -29,7 +29,7 @@ type a1Range struct {
 	anchorOnly                         bool
 }
 
-var cellPattern = regexp.MustCompile(`^\$?([A-Za-z]+)?\$?([0-9]+)?$`)
+var cellPattern = regexp.MustCompile(`^(?:\$?([A-Za-z]+))?(?:\$?([0-9]+))?$`)
 var simpleSheetTitle = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var r1c1Range = regexp.MustCompile(`^([^!]+!)?R[0-9]+C[0-9]+(:R[0-9]+C[0-9]+)?$`)
 
@@ -182,7 +182,7 @@ func (s *spreadsheetRecord) parseRange(raw string) (a1Range, error) {
 			return a1Range{}, bad("reversed A1 range")
 		}
 	}
-	return a1Range{tab: tab, startRow: row, endRow: endRow, startCol: col, endCol: endCol, anchorOnly: hasRow && hasCol && endRow == row+1 && endCol == col+1}, nil
+	return a1Range{tab: tab, startRow: row, endRow: endRow, startCol: col, endCol: endCol, anchorOnly: !hasEnd && hasRow && hasCol}, nil
 }
 
 func columnName(col int) string {
@@ -294,11 +294,11 @@ func (d *Directory) sheetValuesRoute(r *http.Request, id, path string) (any, int
 		if err != nil {
 			return nil, 0, err
 		}
-		rows, err := inputValues(body["values"], major)
+		lines, width, err := inputValues(body["values"])
 		if err != nil {
 			return nil, 0, err
 		}
-		stats, err := selected.update(rows)
+		stats, err := selected.update(lines, width, major == "COLUMNS")
 		if err != nil {
 			return nil, 0, err
 		}
@@ -326,44 +326,32 @@ func (d *Directory) sheetValuesRoute(r *http.Request, id, path string) (any, int
 	}
 }
 
-func inputValues(raw any, major string) ([][]any, error) {
+func inputValues(raw any) ([][]any, int, error) {
 	if raw == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 	outer, ok := raw.([]any)
 	if !ok {
-		return nil, bad("values must be an array of arrays")
+		return nil, 0, bad("values must be an array of arrays")
 	}
-	rows := make([][]any, len(outer))
+	lines := make([][]any, len(outer))
 	width := 0
 	for i, raw := range outer {
-		row, ok := raw.([]any)
+		line, ok := raw.([]any)
 		if !ok {
-			return nil, bad("invalid values row")
+			return nil, 0, bad("invalid values row")
 		}
-		for _, cell := range row {
+		for _, cell := range line {
 			switch cell.(type) {
 			case nil, string, bool, float64:
 			default:
-				return nil, bad("cell values must be strings, numbers, or booleans")
+				return nil, 0, bad("cell values must be strings, numbers, or booleans")
 			}
 		}
-		rows[i] = row
-		width = max(width, len(row))
+		lines[i] = line
+		width = max(width, len(line))
 	}
-	if major == "ROWS" {
-		return rows, nil
-	}
-	transposed := make([][]any, width)
-	for row := range width {
-		transposed[row] = make([]any, len(rows))
-		for col := range rows {
-			if row < len(rows[col]) {
-				transposed[row][col] = rows[col][row]
-			}
-		}
-	}
-	return transposed, nil
+	return lines, width, nil
 }
 
 type updateStats struct {
@@ -371,49 +359,49 @@ type updateStats struct {
 	area              a1Range
 }
 
-func (a a1Range) update(rows [][]any) (updateStats, error) {
+func (a a1Range) update(lines [][]any, width int, columns bool) (updateStats, error) {
 	stats := updateStats{area: a}
-	width := 0
-	for _, row := range rows {
-		width = max(width, len(row))
+	numRows, numCols := len(lines), width
+	if columns {
+		numRows, numCols = width, len(lines)
+		if numRows == 0 {
+			numCols = 0
+		}
 	}
-	if a.startRow+len(rows) > a.tab.rows || a.startCol+width > a.tab.cols {
+	if numRows > a.tab.rows-a.startRow || numCols > a.tab.cols-a.startCol {
 		return stats, bad("values exceed grid limits")
 	}
-	if !a.anchorOnly && (a.startRow+len(rows) > a.endRow || a.startCol+width > a.endCol) {
+	if !a.anchorOnly && (numRows > a.endRow-a.startRow || numCols > a.endCol-a.startCol) {
 		return stats, bad("values exceed requested range")
 	}
-	stats.area.endRow = a.startRow + max(1, len(rows))
-	stats.area.endCol = a.startCol + max(1, width)
-	touchedCols := map[int]bool{}
-	for offset, cells := range rows {
-		row := a.startRow + offset
-		changed := false
-		for i, cell := range cells {
+	stats.area.endRow = a.startRow + max(1, numRows)
+	stats.area.endCol = a.startCol + max(1, numCols)
+	touchedRows, touchedCols := map[int]bool{}, map[int]bool{}
+	for lineIndex, line := range lines {
+		for cellIndex, cell := range line {
 			if cell == nil {
 				continue
 			}
+			rowOffset, colOffset := lineIndex, cellIndex
+			if columns {
+				rowOffset, colOffset = cellIndex, lineIndex
+			}
+			row, col := a.startRow+rowOffset, a.startCol+colOffset
 			for len(a.tab.grid) <= row {
 				a.tab.grid = append(a.tab.grid, nil)
 			}
-			col := a.startCol + i
 			for len(a.tab.grid[row]) <= col {
 				a.tab.grid[row] = append(a.tab.grid[row], nil)
 			}
 			if text, ok := cell.(string); ok && text == "" {
-				a.tab.grid[row][col] = nil
-			} else {
-				a.tab.grid[row][col] = cell
+				cell = nil
 			}
+			a.tab.grid[row][col] = cell
 			stats.cells++
-			changed = true
-			touchedCols[i] = true
-		}
-		if changed {
-			stats.rows++
+			touchedRows[rowOffset], touchedCols[colOffset] = true, true
 		}
 	}
-	stats.cols = len(touchedCols)
+	stats.rows, stats.cols = len(touchedRows), len(touchedCols)
 	return stats, nil
 }
 
@@ -443,49 +431,31 @@ func renderCell(value any, option string) any {
 	return value
 }
 
-func trimValues(rows [][]any) [][]any {
-	for i := range rows {
-		for len(rows[i]) > 0 && rows[i][len(rows[i])-1] == "" {
-			rows[i] = rows[i][:len(rows[i])-1]
-		}
-		if rows[i] == nil {
-			rows[i] = []any{}
-		}
-	}
-	for len(rows) > 0 && len(rows[len(rows)-1]) == 0 {
-		rows = rows[:len(rows)-1]
-	}
-	return rows
-}
-
 func (a a1Range) valueRange(major, render string) object {
 	result := object{"range": a.name(), "majorDimension": major}
-	rows := [][]any{}
-	width := 0
+	var values [][]any
 	for row := a.startRow; row < min(a.endRow, len(a.tab.grid)); row++ {
-		cells := []any{}
-		for col := a.startCol; col < min(a.endCol, len(a.tab.grid[row])); col++ {
-			cells = append(cells, renderCell(a.tab.grid[row][col], render))
-		}
-		width = max(width, len(cells))
-		rows = append(rows, cells)
-	}
-	if major == "COLUMNS" {
-		transposed := make([][]any, width)
-		for col := range width {
-			for row := range rows {
-				cell := any("")
-				if col < len(rows[row]) {
-					cell = rows[row][col]
-				}
-				transposed[col] = append(transposed[col], cell)
+		line := a.tab.grid[row]
+		for col := a.startCol; col < min(a.endCol, len(line)); col++ {
+			cell := line[col]
+			if cell == nil || cell == "" {
+				continue
 			}
+			outer, inner := row-a.startRow, col-a.startCol
+			if major == "COLUMNS" {
+				outer, inner = inner, outer
+			}
+			for len(values) <= outer {
+				values = append(values, []any{})
+			}
+			for len(values[outer]) < inner {
+				values[outer] = append(values[outer], "")
+			}
+			values[outer] = append(values[outer], renderCell(cell, render))
 		}
-		rows = transposed
 	}
-	rows = trimValues(rows)
-	if len(rows) > 0 {
-		result["values"] = rows
+	if len(values) > 0 {
+		result["values"] = values
 	}
 	return result
 }
@@ -497,8 +467,17 @@ func (s *spreadsheetRecord) responseWithGrid() object {
 		if tab.objectSheet || len(tab.grid) == 0 {
 			continue
 		}
-		rowData := make([]object, len(tab.grid))
+		// A full-sheet read has one GridData block. Keep each row's
+		// position without allocating a separate map for every empty row.
+		emptyRow := struct {
+			Values [0]struct{} `json:"values"`
+		}{}
+		rowData := make([]any, len(tab.grid))
 		for row, cells := range tab.grid {
+			if len(cells) == 0 {
+				rowData[row] = emptyRow
+				continue
+			}
 			values := make([]object, len(cells))
 			for col, cell := range cells {
 				values[col] = object{}

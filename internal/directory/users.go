@@ -86,7 +86,7 @@ func (d *Directory) usersRoute(r *http.Request, path []string) (any, int, error)
 
 var userOutputOnly = []string{
 	"id", "kind", "etag", "customerId", "aliases", "nonEditableAliases",
-	"isAdmin", "isDelegatedAdmin", "isMailboxSetup", "lastLoginTime", "creationTime",
+	"isAdmin", "isDelegatedAdmin", "isGuestUser", "guestAccountInfo", "isMailboxSetup", "lastLoginTime", "creationTime",
 	"deletionTime", "suspensionTime", "suspensionReason", "archivalTime", "thumbnailPhotoUrl",
 	"thumbnailPhotoEtag", "agreedToTerms", "isEnforcedIn2Sv", "isEnrolledIn2Sv",
 }
@@ -118,10 +118,18 @@ func computeFullName(data object) {
 }
 
 func validatePassword(body object, required bool) error {
+	if hash, ok := body["hashFunction"]; ok {
+		if _, valid := hash.(string); !valid {
+			return bad("invalid hashFunction")
+		}
+	}
 	raw, present := body["password"]
 	if !present || raw == nil {
 		if required {
 			return bad("password is required")
+		}
+		if str(body, "hashFunction") != "" {
+			return bad("hashFunction requires a password")
 		}
 		return nil
 	}
@@ -220,8 +228,8 @@ func (d *Directory) createUserLocked(r *http.Request) (object, error) {
 	if _, exists := d.emails[address]; exists {
 		return nil, conflict("email already exists")
 	}
-	if path := str(body, "orgUnitPath"); path != "" && !d.hasOrgUnit(domain, path) {
-		return nil, bad("orgUnitPath not found")
+	if err := d.normalizeUserOrgPath(body, domain); err != nil {
+		return nil, err
 	}
 	id := d.id()
 	data := writableUser(body)
@@ -286,6 +294,7 @@ func (d *Directory) insertGuest(r *http.Request) (any, int, error) {
 	}
 	d.users[id] = &record{data: data, domain: domain, customer: customerID}
 	d.emails[address] = ref{"user", id}
+	d.recordActivityLocked("", "", domain, id, id, "add", "")
 	return clone(data), 200, nil
 }
 
@@ -304,11 +313,14 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 		if err != nil {
 			return nil, 0, err
 		}
-		if domain != user.domain {
-			return nil, 0, bad("user cannot move to another customer")
-		}
 		newAddress = address
 		if address != str(user.data, "primaryEmail") {
+			if user.data["isGuestUser"] == true {
+				return nil, 0, unsupported("changing a guest primary email is not implemented")
+			}
+			if domain != user.domain {
+				return nil, 0, bad("user cannot move to another customer")
+			}
 			if _, exists := d.emails[address]; exists {
 				return nil, 0, conflict("email already exists")
 			}
@@ -320,21 +332,15 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 	if err := validatePassword(body, false); err != nil {
 		return nil, 0, err
 	}
-	if raw, ok := body["archived"]; ok {
-		if _, valid := raw.(bool); !valid {
-			return nil, 0, bad("invalid archived")
+	for _, field := range []string{"archived", "suspended", "changePasswordAtNextLogin"} {
+		if raw, ok := body[field]; ok {
+			if _, valid := raw.(bool); !valid {
+				return nil, 0, bad("invalid " + field)
+			}
 		}
 	}
-	if raw, ok := body["suspended"]; ok {
-		if _, valid := raw.(bool); !valid {
-			return nil, 0, bad("invalid suspended")
-		}
-	}
-	if raw, ok := body["orgUnitPath"]; ok {
-		path, valid := raw.(string)
-		if !valid || !d.hasOrgUnit(user.domain, path) {
-			return nil, 0, bad("orgUnitPath not found")
-		}
+	if err := d.normalizeUserOrgPath(body, user.domain); err != nil {
+		return nil, 0, err
 	}
 	value := writableUser(body)
 	previous := clone(user.data)
@@ -408,6 +414,17 @@ func (d *Directory) deleteUser(user *record) (any, int, error) {
 	return nil, 204, nil
 }
 
+func (d *Directory) normalizeUserOrgPath(body object, domain string) error {
+	if raw, ok := body["orgUnitPath"]; ok {
+		path, valid := raw.(string)
+		if !valid || !d.hasOrgUnit(domain, path) {
+			return bad("invalid or unknown orgUnitPath")
+		}
+		body["orgUnitPath"] = cleanOrgPath(path)
+	}
+	return nil
+}
+
 func (d *Directory) undeleteUser(r *http.Request, key string) (any, int, error) {
 	user := d.users[key]
 	if user == nil || !user.deleted {
@@ -417,12 +434,17 @@ func (d *Directory) undeleteUser(r *http.Request, key string) (any, int, error) 
 	if err != nil {
 		return nil, 0, err
 	}
-	if path := str(body, "orgUnitPath"); path != "" {
-		if !d.hasOrgUnit(user.domain, path) {
-			return nil, 0, bad("orgUnitPath not found")
-		}
-		user.data["orgUnitPath"] = path
+	if err := d.normalizeUserOrgPath(body, user.domain); err != nil {
+		return nil, 0, err
 	}
+	path := str(body, "orgUnitPath")
+	if path == "" {
+		path = cleanOrgPath(str(user.data, "orgUnitPath"))
+		if !d.hasOrgUnit(user.domain, path) {
+			return nil, 0, bad("orgUnitPath is required because the previous organizational unit was removed")
+		}
+	}
+	user.data["orgUnitPath"] = path
 	user.deleted = false
 	delete(user.data, "deletionTime")
 	user.data["etag"] = etag(key, d.idRevision())
@@ -503,6 +525,9 @@ func (d *Directory) listUsers(r *http.Request) (any, int, error) {
 				field = "familyName"
 			}
 			v := strings.Compare(strings.ToLower(str(av, field)), strings.ToLower(str(bv, field)))
+			if v == 0 {
+				v = strings.Compare(str(a, "id"), str(b, "id"))
+			}
 			if q.Get("sortOrder") == "DESCENDING" {
 				return -v
 			}
@@ -545,14 +570,14 @@ func matchesUserQuery(data object, query string) bool {
 	if query == "" {
 		return true
 	}
+	if value, ok := strings.CutPrefix(query, "email:"); ok {
+		return strings.Contains(strings.ToLower(str(data, "primaryEmail")), strings.ToLower(unquoteQuery(value)))
+	}
 	key, value, ok := strings.Cut(query, "=")
 	if !ok {
-		if strings.HasPrefix(query, "email:") {
-			return strings.Contains(strings.ToLower(str(data, "primaryEmail")), strings.ToLower(strings.Trim(strings.TrimPrefix(query, "email:"), "'\"")))
-		}
 		return false
 	}
-	value = strings.Trim(value, "'\"")
+	value = unquoteQuery(value)
 	switch key {
 	case "isSuspended":
 		return (data["suspended"] == true) == (value == "true")
@@ -579,7 +604,7 @@ func validateUserQuery(raw string) error {
 	}
 	key, value, ok := strings.Cut(raw, "=")
 	if ok && (key == "isSuspended" || key == "isArchived") {
-		value = strings.Trim(value, "'\"")
+		value = unquoteQuery(value)
 		if value != "true" && value != "false" {
 			return bad("invalid boolean user search value")
 		}
@@ -593,7 +618,9 @@ func (d *Directory) photoRoute(r *http.Request, user *record) (any, int, error) 
 		if user.photo == nil {
 			return nil, 0, missing("photo not found")
 		}
-		return clone(user.photo), 200, nil
+		photo := clone(user.photo)
+		photo["primaryEmail"] = str(user.data, "primaryEmail")
+		return photo, 200, nil
 	case http.MethodPut, http.MethodPatch:
 		body, err := decode(r)
 		if err != nil {

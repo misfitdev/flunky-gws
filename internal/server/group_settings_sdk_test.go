@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,41 @@ import (
 	"google.golang.org/api/groupssettings/v1"
 	"google.golang.org/api/option"
 )
+
+func TestOfficialGroupsSettingsNormalizationSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.db")
+	srv, closeServer := openPersistentTestServer(t, path, "example.test")
+	defer func() { closeServer() }()
+	dir, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := dir.Groups.Insert(&directory.Group{Email: "metadata@example.test", Name: "Metadata"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPermission := func(permission string) *groupssettings.Groups {
+		t.Helper()
+		api, err := groupssettings.NewService(t.Context(), option.WithEndpoint(srv.URL+"/groups/v1/groups/"), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := api.Groups.Patch(group.Email, &groupssettings.Groups{WhoCanAssistContent: permission}).Do()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if got := setPermission("ALL_MEMBERS").WhoCanMarkFavoriteReplyOnOwnTopic; got != "NONE" {
+		t.Fatalf("first response permission = %q, want NONE", got)
+	}
+	setPermission("NONE")
+	closeServer()
+	srv, closeServer = openPersistentTestServer(t, path, "example.test")
+	if got := setPermission("ALL_MEMBERS").WhoCanMarkFavoriteReplyOnOwnTopic; got != "ALL_MEMBERS" {
+		t.Fatalf("response after restart = %q, want ALL_MEMBERS", got)
+	}
+}
 
 func settingsClients(t *testing.T) (*directory.Service, *groupssettings.Service, func()) {
 	t.Helper()

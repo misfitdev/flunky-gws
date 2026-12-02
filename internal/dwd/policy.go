@@ -2,6 +2,7 @@ package dwd
 
 import (
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 )
@@ -114,6 +115,18 @@ func workspacePath(path string) bool {
 
 func policyFor(method, path string) (route, bool) {
 	pieces := strings.Split(strings.Trim(path, "/"), "/")
+	for i, piece := range pieces {
+		decoded, err := url.PathUnescape(piece)
+		if err != nil {
+			return route{}, false
+		}
+		pieces[i] = decoded
+	}
+	if (method == http.MethodGet || method == http.MethodPut) &&
+		len(pieces) >= 5 && pieces[0] == "v4" && pieces[1] == "spreadsheets" && pieces[3] == "values" &&
+		strings.HasSuffix(pieces[len(pieces)-1], ":clear") {
+		return route{}, false
+	}
 	for _, rule := range routes {
 		if slices.Contains(strings.Fields(rule.methods), method) && matches(rule.path, pieces) {
 			return rule, true
@@ -127,12 +140,15 @@ func policyFor(method, path string) (route, bool) {
 func matches(pattern string, pieces []string) bool {
 	expected := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
 	for i, part := range expected {
-		if i >= len(pieces) || pieces[i] == "" {
+		if i >= len(pieces) {
 			return false
 		}
 		if suffix, ok := strings.CutPrefix(part, "**"); ok {
 			tail := strings.Join(pieces[i:], "/")
 			return len(tail) > len(suffix) && strings.HasSuffix(tail, suffix)
+		}
+		if pieces[i] == "" {
+			return false
 		}
 		if suffix, ok := strings.CutPrefix(part, "*"); ok {
 			if len(pieces[i]) <= len(suffix) || !strings.HasSuffix(pieces[i], suffix) {

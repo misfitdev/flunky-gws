@@ -43,13 +43,22 @@ def main():
         result["sources"][api] = {"url": url, "revision": document["revision"]}
         for name, schema in document["schemas"].items():
             result["schemas"][api + ":" + name] = shape(api, schema)
+        if api == "directory":
+            # Discovery leaves Aliases.aliases items untyped. Both modeled
+            # Directory alias collections emit the Directory Alias resource.
+            result["schemas"]["directory:Aliases"]["fields"]["aliases"]["items"] = {
+                "ref": "directory:Alias",
+            }
 
         def walk(resources):
             for resource in resources.values():
                 for method in resource.get("methods", {}).values():
                     if "$ref" not in method.get("response", {}):
                         continue
-                    path = document.get("servicePath", "") + method.get("flatPath", method["path"])
+                    template = method["path"]
+                    if api != "directory" or "{+orgUnitPath}" not in template:
+                        template = method.get("flatPath", template)
+                    path = document.get("servicePath", "") + template
                     result["routes"].append({
                         "method": method["httpMethod"],
                         "path": "/" + path.lstrip("/"),

@@ -45,6 +45,10 @@ func groupSettingsView(group *record) object {
 // ServeSettingsHTTP serves the published Groups Settings v1 group path on the
 // same state store as Directory. Google identifies these resources by email.
 func (d *Directory) ServeSettingsHTTP(w http.ResponseWriter, r *http.Request) {
+	d.respondLocked(w, r, d.serveSettingsLocked)
+}
+
+func (d *Directory) serveSettingsLocked(w http.ResponseWriter, r *http.Request) {
 	const prefix = "/groups/v1/groups/"
 	key := strings.TrimPrefix(r.URL.Path, prefix)
 	if !strings.HasPrefix(r.URL.Path, prefix) || key == "" || strings.Contains(key, "/") {
@@ -55,8 +59,6 @@ func (d *Directory) ServeSettingsHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, bad("Missing/Invalid attribute value: id"))
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	group, err := d.lookup("group", key)
 	if err != nil {
 		writeError(w, missing("A system error has occurred"))
@@ -135,10 +137,11 @@ func (d *Directory) changeGroupSettings(r *http.Request, group *record) (object,
 			continue
 		}
 		if value == nil {
+			delete(body, key)
 			continue
 		}
 		if kind == "integer" {
-			if _, ok := value.(float64); !ok {
+			if _, ok := integer(value); !ok {
 				return nil, bad(fmt.Sprintf("Invalid value at 'group_settings.max_message_bytes' (TYPE_INT32), %q", fmt.Sprint(value)))
 			}
 		} else {
@@ -234,17 +237,18 @@ func (d *Directory) changeGroupSettings(r *http.Request, group *record) (object,
 	}
 	// A fresh live group exposes NONE here, but the first successful Settings
 	// mutation normalizes this legacy value to the current metadata permission.
-	previousFavoritePermission := str(group.settings, "whoCanMarkFavoriteReplyOnOwnTopic")
+	firstUpdate := !group.settingsNormalized
 	candidate["whoCanMarkFavoriteReplyOnOwnTopic"] = candidate["whoCanAssistContent"]
 	changed := !reflect.DeepEqual(candidate, group.settings) || name != str(group.data, "name") || description != str(group.data, "description")
 	group.settings = candidate
+	group.settingsNormalized = true
 	if name != str(group.data, "name") || description != str(group.data, "description") {
 		group.data["name"] = name
 		group.data["description"] = description
 		group.data["etag"] = etag(str(group.data, "id"), d.idRevision())
 	}
 	result := groupSettingsView(group)
-	if previousFavoritePermission == "NONE" {
+	if firstUpdate {
 		// The live PATCH response still carries the pre-normalized legacy
 		// field; the subsequent GET exposes the normalized value.
 		result["whoCanMarkFavoriteReplyOnOwnTopic"] = "NONE"

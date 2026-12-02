@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,7 +14,7 @@ import (
 
 func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, maxTokenForm)
 	if err := r.ParseForm(); err != nil {
 		oauthError(w, http.StatusBadRequest, "invalid_request")
 		return
@@ -25,8 +26,16 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if form.Get("grant_type") == "" {
+		oauthError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
 	if form.Get("grant_type") != "authorization_code" {
 		oauthError(w, http.StatusBadRequest, "unsupported_grant_type")
+		return
+	}
+	if form.Get("code") == "" || form.Get("redirect_uri") == "" {
+		oauthError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
 	clientID, ok := s.authenticateClient(r, form)
@@ -36,26 +45,22 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	code, ok := s.consumeCode(form, clientID, now)
-	if !ok {
+	code, problem := s.beginExchange(form, clientID)
+	if problem != "" {
+		status := http.StatusBadRequest
+		if problem == "temporarily_unavailable" {
+			status = http.StatusServiceUnavailable
+		}
+		oauthError(w, status, problem)
+		return
+	}
+	access, idToken, err := s.mintReservedToken(code)
+	if errors.Is(err, errInactiveSubject) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant")
 		return
 	}
-	user, active := s.store.OIDCUser(code.user.ID)
-	if !active || user.Email != code.user.Email {
-		oauthError(w, http.StatusBadRequest, "invalid_grant")
-		return
-	}
-	code.user = user
-	access := rand.Text()
-	idToken, err := s.signIDToken(code, access, now)
 	if err != nil {
 		oauthError(w, http.StatusInternalServerError, "server_error")
-		return
-	}
-	if !s.saveAccessToken(access, code, now) {
-		oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -83,23 +88,61 @@ func (s *Server) authenticateClient(r *http.Request, form url.Values) (string, b
 	return id, ok && subtle.ConstantTimeCompare(hash[:], registered.SecretHash[:]) == 1
 }
 
-func (s *Server) consumeCode(form url.Values, clientID string, now time.Time) (authorizationCode, bool) {
+// beginExchange claims the code and reserves capacity in one critical
+// section. A temporary capacity failure leaves the code available for retry.
+func (s *Server) beginExchange(form url.Values, clientID string) (authorizationCode, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
 	id := form.Get("code")
 	code, ok := s.codes[id]
 	if !ok {
-		return authorizationCode{}, false
+		return authorizationCode{}, "invalid_grant"
 	}
 	if !now.Before(code.expires) {
 		delete(s.codes, id)
-		return authorizationCode{}, false
+		return authorizationCode{}, "invalid_grant"
 	}
-	if code.clientID != clientID || code.redirectURI != form.Get("redirect_uri") || !proofMatches(code, form.Get("code_verifier")) {
-		return authorizationCode{}, false
+	if code.clientID != clientID || code.redirectURI != form.Get("redirect_uri") ||
+		!validRedirect(code.redirectURI) || !proofMatches(code, form.Get("code_verifier")) {
+		return authorizationCode{}, "invalid_grant"
+	}
+	if len(s.accessTokens)+s.exchanging >= maxInFlight {
+		for tokenID, entry := range s.accessTokens {
+			if !now.Before(entry.expires) {
+				delete(s.accessTokens, tokenID)
+			}
+		}
+	}
+	if len(s.accessTokens)+s.exchanging >= maxInFlight {
+		return authorizationCode{}, "temporarily_unavailable"
 	}
 	delete(s.codes, id)
-	return code, true
+	s.exchanging++
+	return code, ""
+}
+
+var errInactiveSubject = errors.New("OIDC subject is unavailable")
+
+func (s *Server) mintReservedToken(code authorizationCode) (access, idToken string, err error) {
+	var issuedAt time.Time
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.exchanging--
+		if err == nil && idToken != "" {
+			s.accessTokens[access] = accessToken{user: code.user, scopes: code.scopes, expires: issuedAt.Add(tokenTTL)}
+		}
+	}()
+	user, active := s.store.OIDCUser(code.user.ID)
+	if !active || user.Email != code.user.Email {
+		return "", "", errInactiveSubject
+	}
+	code.user = user
+	issuedAt = time.Now()
+	access = rand.Text()
+	idToken, err = s.signIDToken(code, access, issuedAt)
+	return access, idToken, err
 }
 
 func proofMatches(code authorizationCode, verifier string) bool {
@@ -114,23 +157,6 @@ func proofMatches(code authorizationCode, verifier string) bool {
 		verifier = base64.RawURLEncoding.EncodeToString(hash[:])
 	}
 	return subtle.ConstantTimeCompare([]byte(code.challenge), []byte(verifier)) == 1
-}
-
-func (s *Server) saveAccessToken(access string, code authorizationCode, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.accessTokens) >= maxInFlight {
-		for id, entry := range s.accessTokens {
-			if !now.Before(entry.expires) {
-				delete(s.accessTokens, id)
-			}
-		}
-	}
-	if len(s.accessTokens) >= maxInFlight {
-		return false
-	}
-	s.accessTokens[access] = accessToken{user: code.user, scopes: code.scopes, expires: now.Add(tokenTTL)}
-	return true
 }
 
 func (s *Server) userInfo(w http.ResponseWriter, r *http.Request) {

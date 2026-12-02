@@ -68,7 +68,7 @@ func TestDWDMigrationPreservesExistingOIDCState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := migrate(db); err != nil {
+	if err := migrate(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO oidc_state VALUES ('http://workspace.test', 'signing-key', 'existing');
@@ -76,7 +76,7 @@ func TestDWDMigrationPreservesExistingOIDCState(t *testing.T) {
 		PRAGMA user_version=4`); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(db); err != nil {
+	if err := migrate(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	var key string

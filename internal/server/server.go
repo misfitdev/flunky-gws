@@ -13,7 +13,7 @@ import (
 
 // Handler creates an isolated in-memory Workspace API server.
 func Handler() http.Handler {
-	return handler(directory.New(), false)
+	return withHealth(directory.BufferRequestBody(handler(directory.New(), false)))
 }
 
 type OIDCConfig struct {
@@ -45,7 +45,7 @@ func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, d
 	if path == "" {
 		store, err = directory.NewForDomain(domain)
 	} else {
-		store, err = directory.OpenForDomain(domain, path)
+		store, err = directory.OpenForDomainContext(ctx, domain, path)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -58,8 +58,11 @@ func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, d
 			return nil, nil, errors.Join(err, store.Close())
 		}
 		handler = store.GuardedHTTP(handler, authority.Authorize)
-	} else if path != "" {
-		handler = store.PersistedHTTP(handler)
+	} else {
+		if path != "" {
+			handler = store.PersistedHTTP(handler)
+		}
+		handler = directory.BufferRequestBody(handler)
 	}
 	if config.Issuer != "" {
 		issuer, err := oidc.New(ctx, store, config.Issuer, config.Clients)
@@ -73,15 +76,22 @@ func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, d
 	if authority != nil {
 		handler = authority.Wrap(handler, store.SerializedHTTP, config.Issuer != "")
 	}
-	return handler, store.Close, nil
+	return withHealth(handler), store.Close, nil
+}
+
+func withHealth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok\n"))
+	})
 }
 
 func handler(store *directory.Directory, enforcing bool) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte("ok\n"))
-	})
 	mux.Handle("/admin/directory/v1/", store)
 	mux.HandleFunc("/admin/directory_v1/channels/stop", store.ServeDirectoryChannelsStopHTTP)
 	mux.HandleFunc("/admin/reports/v1/", store.ServeReportsHTTP)

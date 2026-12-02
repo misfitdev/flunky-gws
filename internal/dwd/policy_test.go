@@ -22,6 +22,8 @@ func TestMethodPolicyScopeAndRole(t *testing.T) {
 		{"POST", "/admin/directory/v1/users/1/signOut", user, true, false},
 		{"POST", "/admin/directory/v1/users/1/signOut", security, true, true},
 		{"GET", "/admin/directory/v1/customer/my_customer/orgunits/Engineering/Platform", orgUnitRO, true, true},
+		{"GET", "/admin/directory/v1/customer/my_customer/orgunits//Engineering/Platform", orgUnitRO, true, true},
+		{"GET", "/admin/directory/v1/groups/group%2Fopaque/members", memberRO, true, true},
 		{"PATCH", "/admin/directory/v1/customer/my_customer/orgunits/Engineering/Platform", orgUnitRO, true, false},
 		{"GET", "/groups/v1/groups/team@example.test", settings, false, false},
 		{"POST", "/admin/reports_v1/channels/stop", audit, true, true},
@@ -47,6 +49,11 @@ func TestMethodPolicyScopeAndRole(t *testing.T) {
 	} {
 		if _, ok := policyFor(http.MethodGet, unknown); ok {
 			t.Errorf("unimplemented route %s was allowed", unknown)
+		}
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		if _, ok := policyFor(method, "/v4/spreadsheets/2/values/'Ops%2FTeam'!A1%3Aclear"); ok {
+			t.Errorf("%s matched the POST-only Sheets clear action", method)
 		}
 	}
 }

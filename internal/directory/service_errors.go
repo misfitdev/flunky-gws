@@ -2,7 +2,9 @@ package directory
 
 import (
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
@@ -16,10 +18,13 @@ func checkInputFields(body object, schema string, supported ...string) error {
 	for _, field := range supported {
 		allowed[field] = true
 	}
-	for field := range body {
+	fields := slices.Sorted(maps.Keys(body))
+	for _, field := range fields {
 		if !responsefields.KnownField(schema, field) {
 			return bad("Unknown name \"" + field + "\"")
 		}
+	}
+	for _, field := range fields {
 		if len(supported) > 0 && !allowed[field] {
 			return unsupported("request field is not implemented: " + field)
 		}

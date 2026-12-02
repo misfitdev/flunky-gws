@@ -67,7 +67,7 @@ func aliasObject(owner *record, alias string) object {
 	return object{
 		"kind": "admin#directory#alias", "id": str(owner.data, "id"),
 		"primaryEmail": primaryEmail(owner), "alias": alias,
-		"etag": etag(str(owner.data, "id"), 1),
+		"etag": str(owner.data, "etag"),
 	}
 }
 

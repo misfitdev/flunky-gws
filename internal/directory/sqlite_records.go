@@ -12,7 +12,7 @@ import (
 // Resource JSON preserves the API's extensible profile fields. Identities,
 // address uniqueness, ownership, memberships, and audit sequence are SQL keys
 // and relationships, rather than one serialized organization snapshot.
-func createRecordSchema(tx *sql.Tx) error {
+func createRecordSchema(ctx context.Context, tx *sql.Tx) error {
 	for _, statement := range []string{
 		`CREATE TABLE organizations (singleton INTEGER PRIMARY KEY CHECK(singleton=1), organization TEXT NOT NULL UNIQUE, next_id INTEGER NOT NULL, primary_domain TEXT NOT NULL, audit_sequence INTEGER NOT NULL)`,
 		`CREATE TABLE workspace_resources (organization TEXT NOT NULL REFERENCES organizations(organization), kind TEXT NOT NULL CHECK(kind IN ('user','group','external_member','orgunit','transfer','drive_file','calendar_event','spreadsheet','watch')), id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(organization,kind,id))`,
@@ -20,43 +20,77 @@ func createRecordSchema(tx *sql.Tx) error {
 		`CREATE TABLE identity_addresses (organization TEXT NOT NULL, address TEXT NOT NULL, owner_kind TEXT NOT NULL CHECK(owner_kind IN ('user','group')), owner_id TEXT NOT NULL, PRIMARY KEY(organization,address), FOREIGN KEY(organization,owner_kind,owner_id) REFERENCES workspace_resources(organization,kind,id) DEFERRABLE INITIALLY DEFERRED)`,
 		`CREATE TABLE audit_activities (organization TEXT NOT NULL REFERENCES organizations(organization), sequence INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(organization,sequence))`,
 	} {
-		if _, err := tx.Exec(statement); err != nil {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func persistRecords(ctx context.Context, tx *sql.Tx, s stateSnapshot) error {
+type resourceKey struct{ kind, id string }
+type relationKey struct{ ownerKind, ownerID, relation, targetKind, targetID string }
+
+type recordRows struct {
+	resources  map[resourceKey]string
+	relations  map[relationKey]string
+	addresses  map[string]storedRef
+	activities map[uint64]string
+}
+
+func persistRecords(ctx context.Context, tx *sql.Tx, s stateSnapshot, previous *recordRows, committed *recordRows) error {
 	if err := validateSnapshot(s, s.Organization); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO organizations (singleton,organization,next_id,primary_domain,audit_sequence) VALUES (1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET next_id=excluded.next_id,primary_domain=excluded.primary_domain,audit_sequence=excluded.audit_sequence`, s.Organization, s.Next, s.Primary, s.AuditSeq); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO organizations (singleton,organization,next_id,primary_domain,audit_sequence) VALUES (1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET next_id=excluded.next_id,primary_domain=excluded.primary_domain,audit_sequence=excluded.audit_sequence WHERE next_id!=excluded.next_id OR primary_domain!=excluded.primary_domain OR audit_sequence!=excluded.audit_sequence`, s.Organization, s.Next, s.Primary, s.AuditSeq); err != nil {
 		return err
 	}
-	for _, table := range []string{"resource_relations", "identity_addresses", "audit_activities", "workspace_resources"} {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE organization=?", s.Organization); err != nil {
-			return err
+	if previous == nil {
+		for _, table := range []string{"resource_relations", "identity_addresses", "audit_activities", "workspace_resources"} {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE organization=?", s.Organization); err != nil {
+				return err
+			}
 		}
+		previous = &recordRows{}
 	}
+	next := recordRows{resources: make(map[resourceKey]string), relations: make(map[relationKey]string),
+		addresses: s.Emails, activities: make(map[uint64]string)}
 	insertResource := func(kind, id string, payload any) error {
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO workspace_resources (organization,kind,id,payload) VALUES (?,?,?,?)", s.Organization, kind, id, string(raw))
+		key := resourceKey{kind, id}
+		if _, duplicate := next.resources[key]; duplicate {
+			return fmt.Errorf("duplicate %s identity %q", kind, id)
+		}
+		encoded := string(raw)
+		next.resources[key] = encoded
+		if previous.resources[key] == encoded {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO workspace_resources (organization,kind,id,payload) VALUES (?,?,?,?) ON CONFLICT(organization,kind,id) DO UPDATE SET payload=excluded.payload", s.Organization, kind, id, encoded)
 		return err
 	}
 	insertRelation := func(ownerKind, ownerID, relation, targetKind, targetID string, payload any) error {
 		var value any
+		var encoded string
 		if payload != nil {
 			raw, err := json.Marshal(payload)
 			if err != nil {
 				return err
 			}
-			value = string(raw)
+			encoded = string(raw)
+			value = encoded
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO resource_relations (organization,owner_kind,owner_id,relation,target_kind,target_id,payload) VALUES (?,?,?,?,?,?,?)", s.Organization, ownerKind, ownerID, relation, targetKind, targetID, value)
+		key := relationKey{ownerKind, ownerID, relation, targetKind, targetID}
+		if _, duplicate := next.relations[key]; duplicate {
+			return fmt.Errorf("duplicate %s relationship on %s %q", relation, ownerKind, ownerID)
+		}
+		next.relations[key] = encoded
+		if prior, exists := previous.relations[key]; exists && prior == encoded {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO resource_relations (organization,owner_kind,owner_id,relation,target_kind,target_id,payload) VALUES (?,?,?,?,?,?,?) ON CONFLICT(organization,owner_kind,owner_id,relation,target_kind,target_id) DO UPDATE SET payload=excluded.payload", s.Organization, ownerKind, ownerID, relation, targetKind, targetID, value)
 		return err
 	}
 	for id, user := range s.Users {
@@ -150,7 +184,10 @@ func persistRecords(ctx context.Context, tx *sql.Tx, s stateSnapshot) error {
 		}
 	}
 	for address, owner := range s.Emails {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO identity_addresses (organization,address,owner_kind,owner_id) VALUES (?,?,?,?)", s.Organization, address, owner.Kind, owner.ID); err != nil {
+		if previous.addresses[address] == owner {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO identity_addresses (organization,address,owner_kind,owner_id) VALUES (?,?,?,?) ON CONFLICT(organization,address) DO UPDATE SET owner_kind=excluded.owner_kind,owner_id=excluded.owner_id", s.Organization, address, owner.Kind, owner.ID); err != nil {
 			return err
 		}
 	}
@@ -164,19 +201,56 @@ func persistRecords(ctx context.Context, tx *sql.Tx, s stateSnapshot) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO audit_activities (organization,sequence,payload) VALUES (?,?,?)", s.Organization, sequence, string(raw)); err != nil {
+		encoded := string(raw)
+		next.activities[sequence] = encoded
+		if previous.activities[sequence] == encoded {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO audit_activities (organization,sequence,payload) VALUES (?,?,?) ON CONFLICT(organization,sequence) DO UPDATE SET payload=excluded.payload", s.Organization, sequence, encoded); err != nil {
 			return err
 		}
 	}
+	// Relationships have deferred foreign keys. Remove obsolete edges and
+	// identities before their targets, all in the transaction with the outbox.
+	for key := range previous.relations {
+		if _, retained := next.relations[key]; !retained {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM resource_relations WHERE organization=? AND owner_kind=? AND owner_id=? AND relation=? AND target_kind=? AND target_id=?",
+				s.Organization, key.ownerKind, key.ownerID, key.relation, key.targetKind, key.targetID); err != nil {
+				return err
+			}
+		}
+	}
+	for address := range previous.addresses {
+		if _, retained := next.addresses[address]; !retained {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM identity_addresses WHERE organization=? AND address=?", s.Organization, address); err != nil {
+				return err
+			}
+		}
+	}
+	for key := range previous.resources {
+		if _, retained := next.resources[key]; !retained {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM workspace_resources WHERE organization=? AND kind=? AND id=?", s.Organization, key.kind, key.id); err != nil {
+				return err
+			}
+		}
+	}
+	for sequence := range previous.activities {
+		if _, retained := next.activities[sequence]; !retained {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM audit_activities WHERE organization=? AND sequence=?", s.Organization, sequence); err != nil {
+				return err
+			}
+		}
+	}
+	*committed = next
 	return nil
 }
 
-func loadRecords(db *sql.DB) (stateSnapshot, error) {
+func loadRecords(ctx context.Context, db *sql.DB) (stateSnapshot, error) {
 	s := stateSnapshot{Version: 1, Groups: map[string]*storedRecord{}, Users: map[string]*storedRecord{}, Emails: map[string]storedRef{}, OrgUnits: map[string]map[string]*storedRecord{}, Transfers: map[string]object{}, DriveFiles: map[string]object{}, CalendarEvents: map[string]object{}, Spreadsheets: map[string]*spreadsheetRecord{}, Watches: map[string]storedWatch{}}
-	if err := db.QueryRow("SELECT organization,next_id,primary_domain,audit_sequence FROM organizations WHERE singleton=1").Scan(&s.Organization, &s.Next, &s.Primary, &s.AuditSeq); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT organization,next_id,primary_domain,audit_sequence FROM organizations WHERE singleton=1").Scan(&s.Organization, &s.Next, &s.Primary, &s.AuditSeq); err != nil {
 		return s, err
 	}
-	rows, err := db.Query("SELECT kind,id,payload FROM workspace_resources WHERE organization=?", s.Organization)
+	rows, err := db.QueryContext(ctx, "SELECT kind,id,payload FROM workspace_resources WHERE organization=?", s.Organization)
 	if err != nil {
 		return s, err
 	}
@@ -244,7 +318,7 @@ func loadRecords(db *sql.DB) (stateSnapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	rows, err = db.Query("SELECT owner_id,target_id,payload FROM resource_relations WHERE organization=? AND relation='membership'", s.Organization)
+	rows, err = db.QueryContext(ctx, "SELECT owner_id,target_id,payload FROM resource_relations WHERE organization=? AND relation='membership'", s.Organization)
 	if err != nil {
 		return s, err
 	}
@@ -270,7 +344,7 @@ func loadRecords(db *sql.DB) (stateSnapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	rows, err = db.Query("SELECT address,owner_kind,owner_id FROM identity_addresses WHERE organization=?", s.Organization)
+	rows, err = db.QueryContext(ctx, "SELECT address,owner_kind,owner_id FROM identity_addresses WHERE organization=?", s.Organization)
 	if err != nil {
 		return s, err
 	}
@@ -288,7 +362,7 @@ func loadRecords(db *sql.DB) (stateSnapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	rows, err = db.Query("SELECT payload FROM audit_activities WHERE organization=? ORDER BY sequence", s.Organization)
+	rows, err = db.QueryContext(ctx, "SELECT payload FROM audit_activities WHERE organization=? ORDER BY sequence", s.Organization)
 	if err != nil {
 		return s, err
 	}

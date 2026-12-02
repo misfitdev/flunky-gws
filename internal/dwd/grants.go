@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/mail"
 	"slices"
@@ -50,6 +51,9 @@ func validateGrant(grant Grant) (registeredGrant, error) {
 	if !ok || key.N.BitLen() < 2048 || key.N.BitLen() > 8192 {
 		return registeredGrant{}, errors.New("expected an RSA public key from 2048 to 8192 bits")
 	}
+	if key.E < 3 || key.E%2 == 0 {
+		return registeredGrant{}, errors.New("expected an odd RSA public exponent of at least 3")
+	}
 	if len(grant.Scopes) == 0 {
 		return registeredGrant{}, errors.New("at least one supported Workspace scope is required")
 	}
@@ -79,7 +83,7 @@ func (a *Authority) setGrant(grant registeredGrant) {
 	a.revoke(grant.ClientID)
 }
 
-func (a *Authority) manageGrant(w http.ResponseWriter, r *http.Request) {
+func (a *Authority) manageGrant(w http.ResponseWriter, r *http.Request, serialize func(http.Handler) http.Handler) {
 	if !a.requireAdmin(w, r) {
 		return
 	}
@@ -88,6 +92,21 @@ func (a *Authority) manageGrant(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusNotFound, "NOT_FOUND", "notFound", "Expected a numeric DWD client ID")
 		return
 	}
+	var registered registeredGrant
+	if r.Method == http.MethodPut {
+		var err error
+		registered, err = readGrant(w, r, id)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid", err.Error())
+			return
+		}
+	}
+	serialize(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.manageGrantLocked(w, r, id, registered)
+	})).ServeHTTP(w, r)
+}
+
+func (a *Authority) manageGrantLocked(w http.ResponseWriter, r *http.Request, id string, registered registeredGrant) {
 	old, exists := a.grants[id]
 	switch r.Method {
 	case http.MethodGet:
@@ -97,7 +116,7 @@ func (a *Authority) manageGrant(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, old.Grant)
 	case http.MethodPut:
-		a.putGrant(w, r, id, old, exists)
+		a.putGrant(w, r, id, registered, old, exists)
 	case http.MethodDelete:
 		if exists {
 			if err := a.store.DeleteDWDGrant(r.Context(), id); err != nil {
@@ -115,21 +134,28 @@ func (a *Authority) manageGrant(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *Authority) putGrant(w http.ResponseWriter, r *http.Request, id string, old registeredGrant, exists bool) {
+func readGrant(w http.ResponseWriter, r *http.Request, id string) (registeredGrant, error) {
 	var request Grant
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF ||
 		(request.ClientID != "" && request.ClientID != id) {
-		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid", "Invalid DWD grant")
-		return
+		return registeredGrant{}, errors.New("Invalid DWD grant")
 	}
 	request.ClientID = id
 	registered, err := validateGrant(request)
 	if err != nil {
-		apiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid", err.Error())
-		return
+		return registeredGrant{}, err
 	}
+	// Keep older stored grants manageable so an operator can replace or
+	// remove them. Reject keys the verifier cannot use on new writes.
+	if registered.key.N.Bit(0) == 0 || registered.key.E > math.MaxInt32 {
+		return registeredGrant{}, errors.New("invalid RSA verification key")
+	}
+	return registered, nil
+}
+
+func (a *Authority) putGrant(w http.ResponseWriter, r *http.Request, id string, registered, old registeredGrant, exists bool) {
 	if prior := a.accounts[registered.ServiceAccount]; prior != "" && prior != id {
 		apiError(w, http.StatusConflict, "ALREADY_EXISTS", "duplicate", "Service account already has another client ID")
 		return

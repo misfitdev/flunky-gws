@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -54,9 +55,10 @@ var dwdScopes = []string{
 }
 
 type dwdServer struct {
-	t       *testing.T
-	base    string
-	control string
+	t        *testing.T
+	base     string
+	control  string
+	audience string
 }
 
 func openDWDTest(t *testing.T, path string, withOIDC bool) (dwdServer, func()) {
@@ -151,7 +153,7 @@ func (d dwdServer) seedAdmin() {
 func (d dwdServer) tokenConfig(key *rsa.PrivateKey, subject string, scopes ...string) jwt.Config {
 	private := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	return jwt.Config{Email: dwdService, PrivateKey: private, PrivateKeyID: "workspace-test-key",
-		TokenURL: d.base + "/token", Subject: subject, Scopes: scopes}
+		TokenURL: d.base + "/token", Audience: d.audience, Subject: subject, Scopes: scopes}
 }
 
 func (d dwdServer) token(key *rsa.PrivateKey, subject string, scopes ...string) string {
@@ -386,6 +388,10 @@ func TestDWDGrantDurabilityAndRevocation(t *testing.T) {
 	grant := grantFor(t, key)
 	d.write(http.MethodPut, dwdGrantPath, d.control, grant, http.StatusOK)
 	old := d.token(key, dwdAdminEmail, directory.AdminDirectoryGroupScope)
+	unusable := *key
+	unusable.PublicKey.N = new(big.Int).SetBit(key.N, 0, 0)
+	d.write(http.MethodPut, dwdGrantPath, d.control, grantFor(t, &unusable), http.StatusBadRequest)
+	d.write(http.MethodGet, "/admin/directory/v1/groups?customer=my_customer", old, nil, http.StatusOK)
 	d.write(http.MethodPut, dwdGrantPath, d.control, grant, http.StatusOK)
 	d.write(http.MethodGet, "/admin/directory/v1/groups?customer=my_customer", old, nil, http.StatusOK)
 	d.write(http.MethodDelete, dwdGrantPath, d.control, nil, http.StatusNoContent)

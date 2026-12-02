@@ -29,7 +29,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	noStore(w)
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https: http:")
-	if len(r.URL.RawQuery) > 8<<10 {
+	if len(r.URL.RawQuery) > maxAuthQuery {
 		oauthError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -40,14 +40,17 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	clientID, redirectURI := values.Get("client_id"), values.Get("redirect_uri")
 	registered, ok := s.client(clientID)
-	if !ok || !slices.Contains(registered.RedirectURIs, redirectURI) {
+	if !ok || !slices.Contains(registered.RedirectURIs, redirectURI) || !validRedirect(redirectURI) {
 		oauthError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	state := values.Get("state")
+	state := ""
+	if len(values["state"]) == 1 {
+		state = values.Get("state")
+	}
 	for _, name := range []string{"response_type", "scope", "state", "nonce", "login_hint", "hd", "code_challenge", "code_challenge_method", "prompt", "access_type", "include_granted_scopes"} {
 		if len(values[name]) > 1 {
-			redirect(w, r, redirectURI, "", "error", "invalid_request")
+			redirect(w, r, redirectURI, state, "error", "invalid_request")
 			return
 		}
 	}
@@ -84,6 +87,9 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := values.Get("login_hint")
+	if values.Get("prompt") == "select_account" {
+		key = ""
+	}
 	if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 		if err := r.ParseForm(); err != nil || key != "" {
@@ -105,7 +111,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		_ = picker.Execute(w, struct {
 			Action string
 			Users  []User
-		}{authorizePath + "?" + values.Encode(), s.store.OIDCUsers()})
+		}{authorizePath + "?" + r.URL.RawQuery, s.store.OIDCUsers()})
 		return
 	}
 	user, active := s.store.OIDCUser(key)
@@ -114,27 +120,35 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
 	code := rand.Text()
-	s.mu.Lock()
-	if len(s.codes) >= maxInFlight {
-		for id, entry := range s.codes {
-			if !now.Before(entry.expires) {
-				delete(s.codes, id)
-			}
-		}
-	}
-	if len(s.codes) >= maxInFlight {
-		s.mu.Unlock()
+	if !s.saveCode(code, authorizationCode{
+		clientID: clientID, redirectURI: redirectURI, user: user, scopes: scopes,
+		nonce: values.Get("nonce"), challenge: challenge, method: method,
+	}) {
 		fail("temporarily_unavailable")
 		return
 	}
-	s.codes[code] = authorizationCode{
-		clientID: clientID, redirectURI: redirectURI, user: user, scopes: scopes,
-		nonce: values.Get("nonce"), challenge: challenge, method: method, expires: now.Add(codeTTL),
-	}
-	s.mu.Unlock()
 	redirect(w, r, redirectURI, state, "code", code)
+}
+
+func (s *Server) saveCode(id string, code authorizationCode) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	clientCodes := 0
+	for id, entry := range s.codes {
+		if !now.Before(entry.expires) {
+			delete(s.codes, id)
+		} else if entry.clientID == code.clientID {
+			clientCodes++
+		}
+	}
+	if len(s.codes) >= maxInFlight || clientCodes >= maxCodesPerClient {
+		return false
+	}
+	code.expires = now.Add(codeTTL)
+	s.codes[id] = code
+	return true
 }
 
 func redirect(w http.ResponseWriter, r *http.Request, redirectURI, state, key, value string) {

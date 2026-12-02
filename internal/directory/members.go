@@ -1,6 +1,7 @@
 package directory
 
 import (
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -16,12 +17,7 @@ func (d *Directory) membersRoute(r *http.Request, group *record, path []string) 
 		}
 	}
 	if len(path) == 1 {
-		member := findMember(group, path[0])
-		if member == nil {
-			if owner, ok := d.emails[strings.ToLower(path[0])]; ok {
-				member = group.members[owner.id]
-			}
-		}
+		member := d.findMember(group, path[0])
 		if member == nil {
 			return nil, 0, missing("Resource Not Found: memberKey")
 		}
@@ -51,6 +47,40 @@ func findMember(group *record, key string) *record {
 	for _, member := range group.members {
 		if strings.EqualFold(str(member.data, "email"), key) {
 			return member
+		}
+	}
+	return nil
+}
+
+func (d *Directory) findMember(group *record, key string) *record {
+	if member := group.members[key]; member != nil {
+		return member
+	}
+	for _, kind := range []string{"user", "group"} {
+		owner, err := d.lookup(kind, key)
+		if err == nil && owner.customer == group.customer {
+			if member := memberForOwner(group, owner, kind); member != nil {
+				return member
+			}
+		}
+	}
+	return findMember(group, key)
+}
+
+func memberForOwner(group, owner *record, kind string) *record {
+	if member := group.members[str(owner.data, "id")]; member != nil {
+		return member
+	}
+	// Older email-only members keep their stored membership IDs when a
+	// Directory user is later modeled. Resolve them without rekeying.
+	if kind == "user" {
+		if member := findMember(group, primaryEmail(owner)); member != nil && str(member.data, "type") == "USER" {
+			return member
+		}
+		for _, address := range owner.aliases {
+			if member := findMember(group, address); member != nil && str(member.data, "type") == "USER" {
+				return member
+			}
 		}
 	}
 	return nil
@@ -126,6 +156,7 @@ func (d *Directory) insertMember(r *http.Request, group *record) (any, int, erro
 		}
 		if ownerRecord != nil && ownerRecord.customer == group.customer && !ownerRecord.deleted {
 			memberType, id = strings.ToUpper(owner.kind), owner.id
+			address = primaryEmail(ownerRecord)
 		}
 	}
 	if requestedType != "" && requestedType != memberType {
@@ -152,6 +183,9 @@ func (d *Directory) insertMember(r *http.Request, group *record) (any, int, erro
 			return nil, 0, cycle("Condition not met")
 		}
 	}
+	if d.findMember(group, address) != nil {
+		return nil, 0, conflict("Member already exists.")
+	}
 	if id == "" {
 		id = d.id()
 	}
@@ -160,7 +194,7 @@ func (d *Directory) insertMember(r *http.Request, group *record) (any, int, erro
 	}
 	data := object{
 		"kind": "admin#directory#member", "id": id, "email": address,
-		"role": role, "type": memberType, "status": "ACTIVE", "etag": etag(id, d.next),
+		"role": role, "type": memberType, "status": "ACTIVE", "etag": etag(id, d.idRevision()),
 	}
 	if delivery != "" {
 		data["delivery_settings"] = delivery
@@ -236,19 +270,25 @@ func (d *Directory) listMembers(r *http.Request, group *record) (any, int, error
 			roles[role] = true
 		}
 	}
-	for _, member := range group.members {
-		if len(roles) > 0 && !roles[str(member.data, "role")] {
-			continue
+	seenEmails := map[string]bool{}
+	add := func(member *record) {
+		address := strings.ToLower(str(member.data, "email"))
+		if seenEmails[address] || len(roles) > 0 && !roles[str(member.data, "role")] {
+			return
 		}
+		seenEmails[address] = true
 		data := clone(member.data)
 		delete(data, "delivery_settings")
 		items = append(items, data)
 	}
+	for _, id := range slices.Sorted(maps.Keys(group.members)) {
+		add(group.members[id])
+	}
 	if q.Get("includeDerivedMembership") == "true" {
 		seen := map[string]bool{}
-		for _, member := range group.members {
-			if str(member.data, "type") == "GROUP" {
-				d.collectDerived(str(member.data, "id"), seen, &items, roles)
+		for _, id := range slices.Sorted(maps.Keys(group.members)) {
+			if str(group.members[id].data, "type") == "GROUP" {
+				d.collectDerived(id, seen, add)
 			}
 		}
 	}
@@ -264,7 +304,7 @@ func (d *Directory) listMembers(r *http.Request, group *record) (any, int, error
 	return result, 200, nil
 }
 
-func (d *Directory) collectDerived(id string, seen map[string]bool, items *[]object, roles map[string]bool) {
+func (d *Directory) collectDerived(id string, seen map[string]bool, add func(*record)) {
 	if seen[id] {
 		return
 	}
@@ -273,36 +313,20 @@ func (d *Directory) collectDerived(id string, seen map[string]bool, items *[]obj
 	if group == nil {
 		return
 	}
-	for _, member := range group.members {
-		if len(roles) == 0 || roles[str(member.data, "role")] {
-			*items = append(*items, clone(member.data))
-		}
+	for _, id := range slices.Sorted(maps.Keys(group.members)) {
+		member := group.members[id]
+		add(member)
 		if str(member.data, "type") == "GROUP" {
-			d.collectDerived(str(member.data, "id"), seen, items, roles)
+			d.collectDerived(id, seen, add)
 		}
 	}
 }
 
 func (d *Directory) hasMember(group *record, key string) (any, int, error) {
-	if findMember(group, key) != nil {
-		return object{"isMember": true}, 200, nil
-	}
-	memberID := key
-	if owner, ok := d.emails[strings.ToLower(key)]; ok {
-		memberID = owner.id
-	}
-	if group.members[memberID] != nil {
-		return object{"isMember": true}, 200, nil
-	}
-	for _, member := range group.members {
-		if str(member.data, "type") == "GROUP" && d.reachesMember(str(member.data, "id"), memberID, map[string]bool{}) {
-			return object{"isMember": true}, 200, nil
-		}
-	}
-	return object{"isMember": false}, 200, nil
+	return object{"isMember": d.reachesMember(str(group.data, "id"), key, map[string]bool{})}, 200, nil
 }
 
-func (d *Directory) reachesMember(groupID, memberID string, seen map[string]bool) bool {
+func (d *Directory) reachesMember(groupID, key string, seen map[string]bool) bool {
 	if seen[groupID] {
 		return false
 	}
@@ -311,14 +335,11 @@ func (d *Directory) reachesMember(groupID, memberID string, seen map[string]bool
 	if group == nil {
 		return false
 	}
-	if group.members[memberID] != nil {
-		return true
-	}
-	if findMember(group, memberID) != nil {
+	if d.findMember(group, key) != nil {
 		return true
 	}
 	for id, member := range group.members {
-		if str(member.data, "type") == "GROUP" && d.reachesMember(id, memberID, seen) {
+		if str(member.data, "type") == "GROUP" && d.reachesMember(id, key, seen) {
 			return true
 		}
 	}

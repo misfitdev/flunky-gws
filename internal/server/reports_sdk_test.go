@@ -17,6 +17,44 @@ import (
 	"google.golang.org/api/option"
 )
 
+func TestOfficialReportsFilteredPagination(t *testing.T) {
+	srv := httptest.NewServer(server.Handler())
+	defer srv.Close()
+	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication()}
+	dir, err := directory.NewService(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := reports.NewService(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"oldest", "middle", "newest"} {
+		group, err := dir.Groups.Insert(&directory.Group{Email: name + "@example.test", Name: name}).Do()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dir.Groups.Patch(group.Id, &directory.Group{Description: name}).Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token := ""
+	for i, name := range []string{"newest", "middle", "oldest"} {
+		page, err := api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).PageToken(token).Do()
+		if err != nil || len(page.Items) != 1 || len(page.Items[0].Events) != 1 {
+			t.Fatalf("page %d: %#v (%v)", i, page, err)
+		}
+		found := false
+		for _, parameter := range page.Items[0].Events[0].Parameters {
+			found = found || parameter.Name == "GROUP_EMAIL" && parameter.Value == name+"@example.test"
+		}
+		if !found || (page.NextPageToken != "") != (i < 2) {
+			t.Fatalf("page %d has unexpected fixture or token: %#v", i, page)
+		}
+		token = page.NextPageToken
+	}
+}
+
 func noticeServer(t *testing.T) (*httptest.Server, <-chan http.Header) {
 	t.Helper()
 	notices := make(chan http.Header, 32)

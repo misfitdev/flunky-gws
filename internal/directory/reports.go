@@ -38,6 +38,7 @@ type watchRegistration struct {
 	filterParameter                                                  string
 	queue                                                            chan notice
 	timer                                                            *time.Timer
+	cancel                                                           context.CancelFunc
 	active                                                           atomic.Bool
 	sequence                                                         uint64
 	expires                                                          time.Time
@@ -96,7 +97,7 @@ func (d *Directory) recordActivityLocked(name, category, domain, resourceID, use
 				continue
 			}
 		case "users":
-			if userEvent == "" || watch.event != "" && watch.event != userEvent || watch.domain != "" && watch.domain != domain {
+			if userEvent == "" || watch.event != "" && watch.event != userEvent || watch.domain != "" && watch.domain != domain || watch.customerID != "" && watch.customerID != customer(domain) {
 				continue
 			}
 		case "aliases":
@@ -132,6 +133,9 @@ func (d *Directory) queueNoticeLocked(watch *watchRegistration, state string) {
 }
 
 func (d *Directory) queuePayloadLocked(watch *watchRegistration, state string, body object) {
+	if watch.sequence >= maxWatchSequence {
+		return
+	}
 	watch.sequence++
 	if watch.channel["payload"] != true {
 		body = nil
@@ -155,8 +159,8 @@ const (
 	deliveryRetry
 )
 
-func (d *Directory) sendNotice(channel object, expires time.Time, item notice) deliveryOutcome {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (d *Directory) sendNotice(ctx context.Context, channel object, expires time.Time, item notice) deliveryOutcome {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var payload []byte
 	if item.body != nil {
@@ -167,7 +171,7 @@ func (d *Directory) sendNotice(channel object, expires time.Time, item notice) d
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, str(channel, "address"), bytes.NewReader(payload))
-	if err != nil {
+	if err != nil || !callback.AllowedWebhook(req.URL) {
 		return deliveryComplete
 	}
 	req.Header.Set("User-Agent", "APIs-Google")
@@ -200,23 +204,32 @@ func (d *Directory) sendNotice(channel object, expires time.Time, item notice) d
 	}
 }
 
-func (d *Directory) runWatch(watch *watchRegistration) {
+func (d *Directory) runWatch(ctx context.Context, watch *watchRegistration) {
 	for item := range watch.queue {
 		for attempt := 0; attempt < 3 && watch.active.Load(); attempt++ {
 			if !watch.expires.After(time.Now()) {
 				break
 			}
-			if d.sendNotice(watch.channel, watch.expires, item) == deliveryComplete {
+			if d.sendNotice(ctx, watch.channel, watch.expires, item) == deliveryComplete {
 				break
 			}
 			if attempt < 2 {
-				time.Sleep(time.Duration(1<<attempt) * 100 * time.Millisecond)
+				timer := time.NewTimer(time.Duration(1<<attempt) * 100 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
 			}
 		}
 	}
 }
 
 func (d *Directory) registerWatchLocked(r *http.Request, kind, application, userKey, userID string) (any, int, error) {
+	if d.watchesClosed {
+		return nil, 0, &apiError{status: http.StatusServiceUnavailable, text: "watch service is closed"}
+	}
 	q := r.URL.Query()
 	if kind == "reports" && userKey != "all" {
 		return nil, 0, &apiError{status: 501, reason: "notImplemented", text: "actor filtering is not modeled"}
@@ -240,13 +253,26 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 			return nil, 0, bad("watch is outside configured organization")
 		}
 	}
+	if kind != "reports" && (q.Get("groupIdFilter") != "" || q.Get("filters") != "") {
+		return nil, 0, unsupported("Directory watch filter is not implemented")
+	}
+	customerID := q.Get("customerId")
+	if kind == "users" {
+		customerID = q.Get("customer")
+		if customerID == "my_customer" {
+			customerID = customer(d.primary)
+		}
+	}
 	body, err := decode(r)
 	if err != nil {
 		return nil, 0, err
 	}
 	id, address := str(body, "id"), str(body, "address")
 	target, err := url.Parse(address)
-	if id == "" || len(id) > 64 || len(str(body, "token")) > 256 || err != nil || !callback.Allowed(target) || str(body, "type") != "web_hook" {
+	token, tokenIsString := body["token"].(string)
+	_, tokenSet := body["token"]
+	if id == "" || len(id) > 64 || !channelHeaderValue(id) || tokenSet && !tokenIsString ||
+		len(token) > 256 || !channelHeaderValue(token) || err != nil || !callback.AllowedWebhook(target) || str(body, "type") != "web_hook" {
 		return nil, 0, bad("invalid channel")
 	}
 	if existing := d.watches[id]; existing != nil && !existing.expires.After(time.Now()) {
@@ -262,6 +288,9 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 			return nil, 0, bad("invalid channel expiration")
 		}
 		expiry = time.UnixMilli(ms)
+		if !expiry.Equal(time.Unix(0, expiry.UnixNano())) {
+			return nil, 0, bad("invalid channel expiration")
+		}
 	}
 	if params, ok := body["params"].(map[string]any); ok {
 		if ttl, ok := params["ttl"].(string); ok && str(body, "expiration") == "" {
@@ -293,16 +322,16 @@ func (d *Directory) registerWatchLocked(r *http.Request, kind, application, user
 		}
 		channel["payload"] = payload
 	}
-	if token := str(body, "token"); token != "" {
+	if token != "" {
 		channel["token"] = token
 	}
 	watch := &watchRegistration{
 		channel: channel, kind: kind, application: application, userKey: userKey,
-		userID: userID, eventName: q.Get("eventName"), event: q.Get("event"), customerID: q.Get("customerId"),
+		userID: userID, eventName: q.Get("eventName"), event: q.Get("event"), customerID: customerID,
 		domain: q.Get("domain"), resourceID: str(channel, "resourceId"),
-		groupIDFilter: q.Get("groupIdFilter"), filterResourceID: filterResourceID,
-		filterParameter: filterParameter,
-		queue:           make(chan notice, 256), expires: expiry,
+		filterResourceID: filterResourceID,
+		filterParameter:  filterParameter,
+		queue:            make(chan notice, 256), expires: expiry,
 		generation: d.id(),
 	}
 	watch.active.Store(true)
@@ -318,7 +347,9 @@ func (d *Directory) startMemoryWatchLocked(watch *watchRegistration) {
 	if watch.queue == nil {
 		watch.queue = make(chan notice, 256)
 	}
-	go d.runWatch(watch)
+	ctx, cancel := context.WithCancel(context.Background())
+	watch.cancel = cancel
+	d.watchWorkers.Go(func() { d.runWatch(ctx, watch) })
 	watch.timer = time.AfterFunc(time.Until(watch.expires), func() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -333,10 +364,18 @@ func (d *Directory) stopWatchLocked(watch *watchRegistration) {
 	if watch.timer != nil {
 		watch.timer.Stop()
 	}
+	if watch.cancel != nil {
+		watch.cancel()
+	}
 	delete(d.watches, str(watch.channel, "id"))
 	if watch.queue != nil {
 		close(watch.queue)
 	}
+}
+
+func channelHeaderValue(value string) bool {
+	return value == strings.Trim(value, " \t") &&
+		!strings.ContainsFunc(value, func(r rune) bool { return r < ' ' && r != '\t' || r == 127 })
 }
 
 func (d *Directory) stopChannel(r *http.Request, service string) (any, int, error) {
@@ -353,8 +392,10 @@ func (d *Directory) stopChannel(r *http.Request, service string) (any, int, erro
 }
 
 func (d *Directory) ServeReportsHTTP(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.respondLocked(w, r, d.serveReportsLocked)
+}
+
+func (d *Directory) serveReportsLocked(w http.ResponseWriter, r *http.Request) {
 	path := strings.Trim(r.URL.Path, "/")
 	if path == "admin/reports_v1/channels/stop" && r.Method == http.MethodPost {
 		_, status, err := d.stopChannel(r, "reports")
@@ -393,12 +434,14 @@ func (d *Directory) ServeReportsHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Directory) ServeDirectoryChannelsStopHTTP(w http.ResponseWriter, r *http.Request) {
+	d.respondLocked(w, r, d.serveDirectoryChannelsStopLocked)
+}
+
+func (d *Directory) serveDirectoryChannelsStopLocked(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, missing("route not found"))
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	_, status, err := d.stopChannel(r, "directory")
 	if err != nil {
 		writeError(w, err)
@@ -455,13 +498,16 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 			return nil, 0, bad("invalid pageToken")
 		}
 	}
-	items := make([]object, 0)
+	items := make([]object, 0, min(limit, len(d.activities)))
+	skipped := 0
+	hasMore := false
+	customerID, event := q.Get("customerId"), q.Get("eventName")
 	for i := len(d.activities) - 1; i >= 0; i-- {
 		activity := d.activities[i]
-		if customerID := q.Get("customerId"); customerID != "" && customerID != "my_customer" && customerID != customer(activity.domain) {
+		if customerID != "" && customerID != "my_customer" && customerID != customer(activity.domain) {
 			continue
 		}
-		if event := q.Get("eventName"); event != "" && event != activity.name {
+		if event != "" && event != activity.name {
 			continue
 		}
 		if filterParameter != "" && !matchesActivityParameter(activity.data, filterParameter, filterResourceID) {
@@ -470,15 +516,22 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		if !start.IsZero() && activity.at.Before(start) || !end.IsZero() && activity.at.After(end) {
 			continue
 		}
+		if skipped < startIndex {
+			skipped++
+			continue
+		}
+		if len(items) == limit {
+			hasMore = true
+			break
+		}
 		items = append(items, clone(activity.data))
 	}
-	if startIndex > len(items) {
+	if skipped < startIndex {
 		return nil, 0, bad("invalid pageToken")
 	}
-	endIndex := min(startIndex+limit, len(items))
-	result := object{"kind": "reports#activities", "items": items[startIndex:endIndex]}
-	if endIndex < len(items) {
-		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(endIndex)))
+	result := object{"kind": "reports#activities", "items": items}
+	if hasMore {
+		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(startIndex + len(items))))
 	}
 	return result, 200, nil
 }

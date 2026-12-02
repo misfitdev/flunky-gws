@@ -40,8 +40,10 @@ func transferApplication(id string) object {
 }
 
 func (d *Directory) ServeDataTransferHTTP(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.respondLocked(w, r, d.serveDataTransferLocked)
+}
+
+func (d *Directory) serveDataTransferLocked(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/admin/datatransfer/v1/")
 	parts := strings.Split(path, "/")
 	var result any
@@ -51,10 +53,11 @@ func (d *Directory) ServeDataTransferHTTP(w http.ResponseWriter, r *http.Request
 	case len(parts) == 1 && parts[0] == "applications" && r.Method == http.MethodGet:
 		result, status, err = d.listTransferApplications(r)
 	case len(parts) == 2 && parts[0] == "applications" && r.Method == http.MethodGet:
-		if result = transferApplication(parts[1]); result == nil {
+		application := transferApplication(parts[1])
+		if application == nil {
 			err = missing("application not found")
 		} else {
-			status = 200
+			result, status = application, http.StatusOK
 		}
 	case len(parts) == 1 && parts[0] == "transfers" && r.Method == http.MethodPost:
 		result, status, err = d.insertTransfer(r)

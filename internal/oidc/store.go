@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -70,18 +71,37 @@ func validateClient(registration ClientRegistration) (client, error) {
 		return client{}, errors.New("OIDC client requires client_id, client_secret and redirect_uris")
 	}
 	for _, address := range registration.RedirectURIs {
-		u, err := url.Parse(address)
-		if err != nil || !callback.Allowed(u) || strings.Contains(address, "#") {
+		if !validRedirect(address) {
 			return client{}, errors.New("invalid OIDC client redirect URI")
 		}
-		query, err := url.ParseQuery(u.RawQuery)
-		if err != nil || query.Has("code") || query.Has("state") || query.Has("error") {
-			return client{}, errors.New("invalid OIDC client redirect URI query")
+		minimumQuery := url.Values{
+			"client_id": {registration.ID}, "redirect_uri": {address},
+			"response_type": {"code"}, "scope": {"openid"},
+		}
+		if len(minimumQuery.Encode()) > maxAuthQuery {
+			return client{}, errors.New("OIDC client exceeds authorization query limit")
+		}
+		tokenForm := url.Values{
+			"grant_type": {"authorization_code"}, "redirect_uri": {address},
+			"client_id": {registration.ID}, "client_secret": {registration.Secret},
+			"code": {strings.Repeat("x", 128)}, "code_verifier": {strings.Repeat("x", 128)},
+		}
+		if len(tokenForm.Encode()) > maxTokenForm {
+			return client{}, errors.New("OIDC client exceeds authorization-code exchange form limit")
 		}
 	}
 	return client{
 		SecretHash: sha256.Sum256([]byte(registration.Secret)), RedirectURIs: slices.Clone(registration.RedirectURIs),
 	}, nil
+}
+
+func validRedirect(address string) bool {
+	u, err := url.Parse(address)
+	if err != nil || !callback.Allowed(u) || strings.Contains(address, "#") {
+		return false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	return err == nil && !query.Has("code") && !query.Has("state") && !query.Has("error")
 }
 
 var errDuplicateClient = errors.New("duplicate OIDC client ID")
@@ -110,27 +130,36 @@ func (s *Server) registerClient(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.registrationMu.Lock()
+	defer s.registrationMu.Unlock()
 	_, configured := s.configuredClients[registration.ID]
+	s.mu.Lock()
 	_, exists := s.fixtureClients[registration.ID]
+	full := len(s.fixtureClients) >= 256
+	var updated map[string]client
+	if !configured && !exists && !full {
+		updated = maps.Clone(s.fixtureClients)
+	}
+	s.mu.Unlock()
 	if configured || exists {
 		oauthError(w, http.StatusConflict, "invalid_client")
 		return
 	}
-	if len(s.fixtureClients) >= 256 {
+	if full {
 		oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
 		return
 	}
-	s.fixtureClients[registration.ID] = registered
-	raw, err := json.Marshal(s.fixtureClients)
+	updated[registration.ID] = registered
+	raw, err := json.Marshal(updated)
 	if err == nil {
 		err = s.store.SaveOIDCState(r.Context(), s.issuer, "clients", raw)
 	}
 	if err != nil {
-		delete(s.fixtureClients, registration.ID)
 		oauthError(w, http.StatusInternalServerError, "server_error")
 		return
 	}
+	s.mu.Lock()
+	s.fixtureClients = updated
+	s.mu.Unlock()
 	writeJSON(w, http.StatusCreated, map[string]string{"client_id": registration.ID})
 }

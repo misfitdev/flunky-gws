@@ -7,7 +7,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -177,7 +179,17 @@ func resolve(s *schema) *schema {
 	}
 	return s
 }
+
+type validationKey struct {
+	selection *selection
+	schema    *schema
+}
+
 func validate(selected *selection, s *schema) error {
+	return validateSelection(selected, s, make(map[validationKey]error))
+}
+
+func validateSelection(selected *selection, s *schema, checked map[validationKey]error) (err error) {
 	if selected.leaf && len(selected.fields) == 0 {
 		return nil
 	}
@@ -185,18 +197,37 @@ func validate(selected *selection, s *schema) error {
 	if s == nil {
 		return fmt.Errorf("response schema unavailable")
 	}
+	key := validationKey{selected, s}
+	if prior, ok := checked[key]; ok {
+		return prior
+	}
+	// Wildcards can visit the same schema through different fields.
+	defer func() { checked[key] = err }()
 	for name, child := range selected.fields {
-		if name == "*" && child.leaf {
+		if name == "*" {
+			if len(child.fields) == 0 {
+				continue
+			}
+			matches := s.Map != nil && validateSelection(child, s.Map, checked) == nil
+			for _, field := range s.Fields {
+				if !matches && validateSelection(child, field, checked) == nil {
+					matches = true
+					break
+				}
+			}
+			if !matches {
+				return fmt.Errorf("Invalid field selection %s", name)
+			}
 			continue
 		}
 		next := s.Fields[name]
-		if next == nil && s.Map != nil {
+		if next == nil {
 			next = s.Map
 		}
 		if next == nil {
 			return fmt.Errorf("Invalid field selection %s", name)
 		}
-		if err := validate(child, next); err != nil {
+		if err := validateSelection(child, next, checked); err != nil {
 			return err
 		}
 	}
@@ -215,13 +246,9 @@ func project(value any, selected *selection) any {
 		return out
 	case map[string]any:
 		out := map[string]any{}
-		if wildcard := selected.fields["*"]; wildcard != nil {
-			for name, item := range data {
-				out[name] = project(item, wildcard)
-			}
-		}
-		for name, child := range selected.fields {
-			if item, ok := data[name]; ok {
+		for name, item := range data {
+			child := union(selected.fields["*"], selected.fields[name])
+			if child != nil {
 				out[name] = project(item, child)
 			}
 		}
@@ -229,6 +256,26 @@ func project(value any, selected *selection) any {
 	default:
 		return value
 	}
+}
+
+func union(a, b *selection) *selection {
+	if a == nil {
+		return b
+	}
+	if b == nil || a.leaf {
+		return a
+	}
+	if b.leaf {
+		return b
+	}
+	out := &selection{fields: make(map[string]*selection, len(a.fields)+len(b.fields))}
+	for name, child := range a.fields {
+		out.fields[name] = child
+	}
+	for name, child := range b.fields {
+		out.fields[name] = union(out.fields[name], child)
+	}
+	return out
 }
 
 func fail(w http.ResponseWriter, code int, message string) {
@@ -241,7 +288,25 @@ func fail(w http.ResponseWriter, code int, message string) {
 func Wrap(next http.Handler) http.Handler {
 	loadOnce.Do(load)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mask := r.URL.Query().Get("fields")
+		var mask string
+		fieldsSeen := false
+		for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
+			key, _, _ := strings.Cut(pair, "=")
+			if key, err := url.QueryUnescape(key); err != nil || key != "fields" {
+				continue
+			}
+			if fieldsSeen {
+				fail(w, 400, "fields must occur once")
+				return
+			}
+			query, err := url.ParseQuery(pair)
+			if err != nil {
+				fail(w, 400, "invalid fields query encoding")
+				return
+			}
+			mask = query.Get("fields")
+			fieldsSeen = true
+		}
 		if mask == "" {
 			next.ServeHTTP(w, r)
 			return
@@ -251,8 +316,12 @@ func Wrap(next http.Handler) http.Handler {
 			return
 		}
 		var responseSchema *schema
+		path := r.URL.EscapedPath()
+		if strings.HasPrefix(path, "/admin/directory/v1/") {
+			path = strings.TrimRight(path, "/")
+		}
 		for _, route := range contractData.Routes {
-			if route.Method == r.Method && route.pattern.MatchString(r.URL.Path) {
+			if route.Method == r.Method && route.pattern.MatchString(path) {
 				responseSchema = contractData.Schemas[route.Schema]
 				break
 			}
@@ -275,7 +344,10 @@ func Wrap(next http.Handler) http.Handler {
 		body := buffer.body.Bytes()
 		if buffer.status < 400 && buffer.status != 204 {
 			var value any
-			if err := json.Unmarshal(body, &value); err == nil {
+			decoder := json.NewDecoder(bytes.NewReader(body))
+			decoder.UseNumber()
+			var extra any
+			if err := decoder.Decode(&value); err == nil && decoder.Decode(&extra) == io.EOF {
 				if projected, err := json.Marshal(project(value, selected)); err == nil {
 					body = projected
 				}

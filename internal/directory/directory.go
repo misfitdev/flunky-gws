@@ -15,22 +15,25 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/misfitdev/floci-gws/internal/callback"
 )
 
 type object = map[string]any
 
 type record struct {
-	data      object
-	domain    string
-	customer  string
-	aliases   []string
-	deleted   bool
-	members   map[string]*record
-	photo     object
-	settings  object
-	labels    map[string]string
-	createdAt string
-	updatedAt string
+	data               object
+	domain             string
+	customer           string
+	aliases            []string
+	deleted            bool
+	members            map[string]*record
+	photo              object
+	settings           object
+	settingsNormalized bool
+	labels             map[string]string
+	createdAt          string
+	updatedAt          string
 }
 
 type ref struct{ kind, id string }
@@ -40,6 +43,7 @@ type Directory struct {
 	mu             sync.RWMutex
 	requestMu      sync.Mutex
 	db             *sql.DB
+	durableRows    *recordRows // published after SQLite commit under requestMu
 	pending        []pendingNotice
 	resetOutbox    bool
 	deliveryStop   chan struct{}
@@ -62,6 +66,8 @@ type Directory struct {
 	calendarEvents map[string]object
 	spreadsheets   map[string]*spreadsheetRecord
 	watches        map[string]*watchRegistration
+	watchWorkers   sync.WaitGroup
+	watchesClosed  bool
 	deliveryClient *http.Client
 }
 
@@ -69,7 +75,7 @@ func New() *Directory {
 	return &Directory{
 		groups: make(map[string]*record), users: make(map[string]*record),
 		emails: make(map[string]ref), orgUnits: make(map[string]map[string]*record),
-		watches: make(map[string]*watchRegistration), deliveryClient: &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
+		watches: make(map[string]*watchRegistration), deliveryClient: callback.NewWebhookClient(),
 		transfers: make(map[string]object), driveFiles: make(map[string]object), calendarEvents: make(map[string]object),
 		spreadsheets: make(map[string]*spreadsheetRecord),
 	}
@@ -135,13 +141,18 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 func decode(r *http.Request) (object, error) {
 	defer r.Body.Close()
-	d := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
+	limited := &io.LimitedReader{R: r.Body, N: maxWorkspaceBody + 1}
+	d := json.NewDecoder(limited)
 	var value object
 	if err := d.Decode(&value); err != nil || value == nil {
 		return nil, bad("invalid JSON body")
 	}
 	var extra any
-	if err := d.Decode(&extra); err != io.EOF {
+	err := d.Decode(&extra)
+	if limited.N == 0 {
+		return nil, bad("JSON body exceeds size limit")
+	}
+	if err != io.EOF {
 		return nil, bad("multiple JSON values")
 	}
 	return value, nil
@@ -287,12 +298,24 @@ func sortItems(items []object, key string, descending bool) {
 func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	const prefix = "/admin/directory/v1/"
-	if !strings.HasPrefix(r.URL.Path, prefix) {
+	parts := strings.Split(strings.Trim(r.URL.EscapedPath(), "/"), "/")
+	if len(parts) < 4 {
 		writeError(w, missing("route not found"))
 		return
 	}
-	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, prefix), "/"), "/")
+	for i, part := range parts {
+		key, err := url.PathUnescape(part)
+		if err != nil {
+			writeError(w, bad("invalid path encoding"))
+			return
+		}
+		parts[i] = key
+	}
+	if parts[0] != "admin" || parts[1] != "directory" || parts[2] != "v1" {
+		writeError(w, missing("route not found"))
+		return
+	}
+	parts = parts[3:]
 	var result any
 	var status int
 	var err error

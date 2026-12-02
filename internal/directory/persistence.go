@@ -1,7 +1,6 @@
 package directory
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -20,7 +19,8 @@ import (
 
 	"github.com/gofrs/flock"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/misfitdev/floci-gws/internal/callback"
 )
@@ -33,18 +33,21 @@ type pendingNotice struct {
 	Body       object `json:"body,omitempty"`
 }
 
+const maxWatchSequence = math.MaxInt64
+
 type storedRecord struct {
-	Data      object                   `json:"data"`
-	Domain    string                   `json:"domain"`
-	Customer  string                   `json:"customer"`
-	Aliases   []string                 `json:"aliases"`
-	Deleted   bool                     `json:"deleted"`
-	Members   map[string]*storedRecord `json:"members"`
-	Photo     object                   `json:"photo"`
-	Settings  object                   `json:"settings"`
-	Labels    map[string]string        `json:"labels"`
-	CreatedAt string                   `json:"createdAt,omitempty"`
-	UpdatedAt string                   `json:"updatedAt,omitempty"`
+	Data               object                   `json:"data"`
+	Domain             string                   `json:"domain"`
+	Customer           string                   `json:"customer"`
+	Aliases            []string                 `json:"aliases"`
+	Deleted            bool                     `json:"deleted"`
+	Members            map[string]*storedRecord `json:"members"`
+	Photo              object                   `json:"photo"`
+	Settings           object                   `json:"settings"`
+	SettingsNormalized bool                     `json:"settingsNormalized,omitempty"`
+	Labels             map[string]string        `json:"labels"`
+	CreatedAt          string                   `json:"createdAt,omitempty"`
+	UpdatedAt          string                   `json:"updatedAt,omitempty"`
 }
 
 type storedRef struct {
@@ -106,7 +109,8 @@ func storeRecord(r *record) *storedRecord {
 	for id, member := range r.members {
 		m[id] = storeRecord(member)
 	}
-	return &storedRecord{Data: r.data, Domain: r.domain, Customer: r.customer, Aliases: r.aliases, Deleted: r.deleted, Members: m, Photo: r.photo, Settings: r.settings, Labels: r.labels, CreatedAt: r.createdAt, UpdatedAt: r.updatedAt}
+	return &storedRecord{Data: r.data, Domain: r.domain, Customer: r.customer, Aliases: r.aliases, Deleted: r.deleted, Members: m,
+		Photo: r.photo, Settings: r.settings, SettingsNormalized: r.settingsNormalized, Labels: r.labels, CreatedAt: r.createdAt, UpdatedAt: r.updatedAt}
 }
 
 func restoreRecord(s *storedRecord) *record {
@@ -117,7 +121,12 @@ func restoreRecord(s *storedRecord) *record {
 	for id, member := range s.Members {
 		m[id] = restoreRecord(member)
 	}
-	return &record{data: s.Data, domain: s.Domain, customer: s.Customer, aliases: s.Aliases, deleted: s.Deleted, members: m, photo: s.Photo, settings: s.Settings, labels: s.Labels, createdAt: s.CreatedAt, updatedAt: s.UpdatedAt}
+	// Older groups have no marker. Fresh defaults are NONE for the legacy
+	// permission and OWNERS_AND_MANAGERS for the current one.
+	normalized := s.SettingsNormalized || s.Settings != nil &&
+		(str(s.Settings, "whoCanMarkFavoriteReplyOnOwnTopic") != "NONE" || str(s.Settings, "whoCanAssistContent") == "NONE")
+	return &record{data: s.Data, domain: s.Domain, customer: s.Customer, aliases: s.Aliases, deleted: s.Deleted, members: m,
+		photo: s.Photo, settings: s.Settings, settingsNormalized: normalized, labels: s.Labels, createdAt: s.CreatedAt, updatedAt: s.UpdatedAt}
 }
 
 func (d *Directory) snapshotLocked() stateSnapshot {
@@ -315,14 +324,23 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 		if owner != customerID {
 			return errors.New("foreign organization unit")
 		}
-		for _, unit := range units {
+		ids := make(map[string]bool, len(units))
+		for path, unit := range units {
 			if unit == nil || unit.Customer != customerID {
 				return errors.New("invalid organization unit")
 			}
-			markID(str(unit.Data, "orgUnitId"))
+			id := str(unit.Data, "orgUnitId")
+			if id == "" || ids[id] || cleanOrgPath(path) != path || str(unit.Data, "orgUnitPath") != path {
+				return fmt.Errorf("invalid organizational unit identity or path %q", path)
+			}
+			ids[id] = true
+			markID(id)
 		}
 	}
 	for id, watch := range s.Watches {
+		if watch.Sequence > maxWatchSequence {
+			return fmt.Errorf("channel %q sequence exceeds storage range", id)
+		}
 		if watch.GroupIDFilter != "" || watch.FilterResourceID != "" && watch.FilterParameter == "" {
 			return errors.New("legacy watch uses unimplemented target-resource filtering; stop and recreate that channel before upgrading")
 		}
@@ -358,6 +376,11 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 			}
 		}
 	}
+	for id, event := range s.CalendarEvents {
+		if _, err := time.Parse(time.RFC3339, str(event, "startTime")); err != nil {
+			return fmt.Errorf("calendar event %q has an invalid startTime", id)
+		}
+	}
 	for id, transfer := range s.Transfers {
 		markID(id)
 		if s.Users[str(transfer, "oldOwnerUserId")] == nil || s.Users[str(transfer, "newOwnerUserId")] == nil {
@@ -374,7 +397,7 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 		chartIDs := map[int64]bool{}
 		var largestTab, largestChart int64 = -1, -1
 		for _, tab := range sheet.tabs {
-			if tab == nil || tab.id < 0 || tabIDs[tab.id] || tab.title == "" || titles[strings.ToLower(tab.title)] {
+			if tab == nil || tab.id < 0 || tab.id > math.MaxInt32 || tabIDs[tab.id] || tab.title == "" || titles[strings.ToLower(tab.title)] {
 				return errors.New("invalid spreadsheet tab")
 			}
 			tabIDs[tab.id] = true
@@ -397,15 +420,16 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 			}
 			for _, chart := range tab.charts {
 				chartID, ok := integer(chart["chartId"])
-				if !ok || chartID < 0 || chartIDs[chartID] {
+				if !ok || chartID < 0 || chartID > math.MaxInt32 || chartIDs[chartID] {
 					return errors.New("invalid chart identity")
 				}
 				chartIDs[chartID] = true
 				largestChart = max(largestChart, chartID)
 			}
 		}
-		if sheet.nextTabID <= largestTab || sheet.nextChartID <= largestChart {
-			return errors.New("spreadsheet ID counter would reuse an existing identity")
+		if sheet.nextTabID <= largestTab || sheet.nextChartID <= largestChart ||
+			sheet.nextTabID > math.MaxInt32+1 || sheet.nextChartID > math.MaxInt32+1 {
+			return errors.New("spreadsheet ID counter is outside the valid range")
 		}
 	}
 	if s.Next < largestID {
@@ -433,6 +457,14 @@ func (d *Directory) loadState(raw []byte) error {
 // OpenForDomain opens one organization's durable state. The database directory
 // must be writable by the server UID, including SQLite journal files.
 func OpenForDomain(domain, path string) (*Directory, error) {
+	return OpenForDomainContext(context.Background(), domain, path)
+}
+
+// OpenForDomainContext initializes durable state using the server startup context.
+func OpenForDomainContext(ctx context.Context, domain, path string) (*Directory, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") {
 		return nil, errors.New("database path is required")
 	}
@@ -468,44 +500,10 @@ func OpenForDomain(domain, path string) (*Directory, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL"); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err = os.Chmod(path, 0600); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err = migrate(db); err != nil {
-		db.Close()
-		return nil, err
-	}
-	snapshot, err := loadRecords(db)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		db.Close()
-		return nil, err
-	}
-	if err == nil {
-		if snapshot.Organization != d.configured {
-			db.Close()
-			return nil, errors.New("database belongs to another organization")
-		}
-		if err = d.restoreLocked(snapshot); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
 	d.db = db
-	initial, err := d.encodeState()
-	if err != nil {
+	if err := d.initializeSQLiteWithRetry(ctx, path); err != nil {
 		d.db = nil
-		db.Close()
-		return nil, err
-	}
-	if err = d.commitState(context.Background(), initial); err != nil {
-		d.db = nil
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	d.processLock = lock
 	d.deliveryStop = make(chan struct{})
@@ -514,21 +512,87 @@ func OpenForDomain(domain, path string) (*Directory, error) {
 	return d, nil
 }
 
-func migrate(db *sql.DB) error {
+// SQLite's busy handler can outwait context cancellation. Retry short
+// waits while holding the process lock, then restore the normal runtime wait.
+func (d *Directory) initializeSQLiteWithRetry(ctx context.Context, path string) error {
+	var busySince time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := d.initializeSQLite(ctx, path)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var status *sqlite.Error
+		if !errors.As(err, &status) || status.Code()&0xff != sqlite3.SQLITE_BUSY {
+			return err
+		}
+		if busySince.IsZero() {
+			busySince = time.Now()
+		}
+		if time.Since(busySince) >= 5*time.Second {
+			return err
+		}
+		// A failed COMMIT can leave a transaction on the driver connection.
+		d.db.SetMaxIdleConns(0)
+		d.db.SetMaxIdleConns(1)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (d *Directory) initializeSQLite(ctx context.Context, path string) error {
+	if _, err := d.db.ExecContext(ctx, "PRAGMA busy_timeout=100; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL"); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		return err
+	}
+	if err := migrate(ctx, d.db); err != nil {
+		return err
+	}
+	snapshot, err := loadRecords(ctx, d.db)
+	switch {
+	case err == nil:
+		if snapshot.Organization != d.configured {
+			return errors.New("database belongs to another organization")
+		}
+		if err := d.restoreLocked(snapshot); err != nil {
+			return err
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	initial, err := d.encodeState()
+	if err != nil {
+		return err
+	}
+	if err := d.commitState(ctx, initial); err != nil {
+		return err
+	}
+	_, err = d.db.ExecContext(ctx, "PRAGMA busy_timeout=5000")
+	return err
+}
+
+func migrate(ctx context.Context, db *sql.DB) error {
 	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
 	if version > 5 {
 		return fmt.Errorf("unsupported database schema version %d", version)
 	}
 	if version < 3 {
-		if err := migrateRecords(db, version); err != nil {
+		if err := migrateRecords(ctx, db, version); err != nil {
 			return err
 		}
 	}
 	if version < 4 {
-		if err := migrateAuthTable(db, 4, `CREATE TABLE oidc_state (
+		if err := migrateAuthTable(ctx, db, 4, `CREATE TABLE oidc_state (
 			issuer TEXT NOT NULL, name TEXT NOT NULL, payload BLOB NOT NULL,
 			PRIMARY KEY (issuer, name)
 		)`); err != nil {
@@ -536,39 +600,39 @@ func migrate(db *sql.DB) error {
 		}
 	}
 	if version < 5 {
-		return migrateAuthTable(db, 5, `CREATE TABLE dwd_grants (
+		return migrateAuthTable(ctx, db, 5, `CREATE TABLE dwd_grants (
 			client_id TEXT PRIMARY KEY NOT NULL, grant_json BLOB NOT NULL
 		)`)
 	}
 	return nil
 }
 
-func migrateAuthTable(db *sql.DB, version int, schema string) error {
-	tx, err := db.Begin()
+func migrateAuthTable(ctx context.Context, db *sql.DB, version int, schema string) error {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(schema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", version)); err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", version)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func migrateRecords(db *sql.DB, version int) error {
+func migrateRecords(ctx context.Context, db *sql.DB, version int) error {
 	if version == 1 {
 		var legacy int
-		if err := db.QueryRow("SELECT count(*) FROM outbox WHERE state <> 'sync'").Scan(&legacy); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM outbox WHERE state <> 'sync'").Scan(&legacy); err != nil {
 			return err
 		}
 		if legacy > 0 {
 			return errors.New("schema 1 has pending notices without event payloads; drain them with the previous version or reset disposable state before upgrading")
 		}
 	}
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -585,14 +649,14 @@ func migrateRecords(db *sql.DB, version int) error {
 		statements = append(statements, "ALTER TABLE outbox ADD COLUMN generation TEXT NOT NULL DEFAULT ''", "ALTER TABLE outbox ADD COLUMN payload TEXT", "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0", "ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0", "CREATE INDEX outbox_due ON outbox (organization,next_attempt_at,id)", "PRAGMA user_version=2")
 	}
 	for _, stmt := range statements {
-		if _, err := tx.Exec(stmt); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
-	if err := createRecordSchema(tx); err != nil {
+	if err := createRecordSchema(ctx, tx); err != nil {
 		return err
 	}
-	rows, err := tx.Query("SELECT organization,payload FROM state")
+	rows, err := tx.QueryContext(ctx, "SELECT organization,payload FROM state")
 	if err != nil {
 		return err
 	}
@@ -623,7 +687,8 @@ func migrateRecords(db *sql.DB, version int) error {
 		return errors.New("database contains multiple organizations")
 	}
 	for _, snapshot := range snapshots {
-		if err := persistRecords(context.Background(), tx, snapshot); err != nil {
+		var rows recordRows
+		if err := persistRecords(ctx, tx, snapshot, nil, &rows); err != nil {
 			return err
 		}
 	}
@@ -633,7 +698,7 @@ func migrateRecords(db *sql.DB, version int) error {
 		"DROP TABLE outbox", "DROP TABLE state", "ALTER TABLE outbox_v3 RENAME TO outbox",
 		"CREATE INDEX outbox_organization ON outbox (organization,id)", "CREATE INDEX outbox_due ON outbox (organization,next_attempt_at,id)", "PRAGMA user_version=3",
 	} {
-		if _, err := tx.Exec(statement); err != nil {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}
 	}
@@ -641,10 +706,17 @@ func migrateRecords(db *sql.DB, version int) error {
 }
 
 func (d *Directory) Close() error {
-	if d.db == nil {
-		return nil
-	}
 	d.closeOnce.Do(func() {
+		if d.db == nil {
+			d.mu.Lock()
+			d.watchesClosed = true
+			for _, watch := range d.watches {
+				d.stopWatchLocked(watch)
+			}
+			d.mu.Unlock()
+			d.watchWorkers.Wait()
+			return
+		}
 		close(d.deliveryStop)
 		<-d.deliveryDone
 		d.closeErr = d.db.Close()
@@ -664,7 +736,26 @@ func (d *Directory) PersistedHTTP(next http.Handler) http.Handler {
 // GuardedHTTP serializes authorization with the operation and any SQLite
 // commit. Rejected requests never enter the snapshot/mutation/outbox path.
 func (d *Directory) GuardedHTTP(next http.Handler, guard func(http.ResponseWriter, *http.Request) bool) http.Handler {
-	return d.workspaceHTTP(next, guard, true)
+	guarded := d.workspaceHTTP(next, guard, true)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if buffersRequestBody(r) {
+			response := &responseBuffer{}
+			if !d.authorizeUpload(response, r, guard) {
+				response.flush(w)
+				return
+			}
+			r = bufferRequestBody(r)
+		}
+		// Check again under the transaction lock. The credential or its
+		// subject can change while the body is arriving.
+		guarded.ServeHTTP(w, r)
+	})
+}
+
+func (d *Directory) authorizeUpload(w http.ResponseWriter, r *http.Request, guard func(http.ResponseWriter, *http.Request) bool) bool {
+	d.requestMu.Lock()
+	defer d.requestMu.Unlock()
+	return d.allowWorkspaceRequest(w, r, guard)
 }
 
 // SerializedHTTP uses the same lock for independent auth control and token
@@ -675,85 +766,77 @@ func (d *Directory) SerializedHTTP(next http.Handler) http.Handler {
 
 func (d *Directory) workspaceHTTP(next http.Handler, guard func(http.ResponseWriter, *http.Request) bool, persist bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		d.requestMu.Lock()
-		defer d.requestMu.Unlock()
-		if d.storageErr != nil {
-			writeError(w, errors.New("state unavailable after rollback failure"))
-			return
-		}
-		if guard != nil && !guard(w, r) {
-			return
-		}
-		if !persist || d.db == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
-			next.ServeHTTP(w, r)
-			return
-		}
-		before, err := d.encodeState()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		buffer := &responseBuffer{headers: make(http.Header)}
-		next.ServeHTTP(buffer, r)
-		if buffer.status >= 400 {
-			if err := d.loadState(before); err != nil {
-				d.storageErr = err
-				slog.Error("state rollback failed", "error", err)
-				writeError(w, err)
-				return
-			}
-			buffer.flush(w)
-			return
-		}
-		after, err := d.encodeState()
-		if err == nil {
-			err = d.commitState(r.Context(), after)
-		}
-		if err != nil {
-			if rollbackErr := d.loadState(before); rollbackErr != nil {
-				d.storageErr = rollbackErr
-				slog.Error("state rollback failed", "error", rollbackErr)
-			}
-			writeError(w, fmt.Errorf("state commit failed: %w", err))
-			return
-		}
-		d.mu.Lock()
-		d.pending = nil
-		d.resetOutbox = false
-		d.mu.Unlock()
-		buffer.flush(w)
+		response := &responseBuffer{}
+		d.serveWorkspace(response, r, next, guard, persist)
+		response.flush(w)
 	})
 }
 
-type responseBuffer struct {
-	headers http.Header
-	body    bytes.Buffer
-	status  int
+func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http.Handler, guard func(http.ResponseWriter, *http.Request) bool, persist bool) {
+	d.requestMu.Lock()
+	defer d.requestMu.Unlock()
+	if !d.allowWorkspaceRequest(w, r, guard) {
+		return
+	}
+	if !persist || d.db == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		next.ServeHTTP(w, r)
+		return
+	}
+	before, err := d.encodeState()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	restore := func() error {
+		err := d.loadState(before)
+		if err != nil {
+			d.storageErr = err
+			slog.Error("state rollback failed", "error", err)
+		}
+		return err
+	}
+	// If normal control flow is interrupted before commit, restore while
+	// requestMu is still held. net/http can then handle the original panic.
+	resolved := false
+	defer func() {
+		if !resolved {
+			_ = restore()
+		}
+	}()
+	next.ServeHTTP(w, r)
+	if w.status >= 400 {
+		err := restore()
+		resolved = true
+		if err != nil {
+			*w = responseBuffer{}
+			writeError(w, err)
+		}
+		return
+	}
+	after, err := d.encodeState()
+	if err == nil {
+		err = d.commitState(r.Context(), after)
+	}
+	if err != nil {
+		_ = restore()
+		resolved = true
+		*w = responseBuffer{}
+		writeError(w, fmt.Errorf("state commit failed: %w", err))
+		return
+	}
+	resolved = true
+	d.mu.Lock()
+	d.pending = nil
+	d.resetOutbox = false
+	d.mu.Unlock()
 }
 
-func (b *responseBuffer) Header() http.Header { return b.headers }
-func (b *responseBuffer) WriteHeader(status int) {
-	if b.status == 0 {
-		b.status = status
+func (d *Directory) allowWorkspaceRequest(w http.ResponseWriter, r *http.Request, guard func(http.ResponseWriter, *http.Request) bool) bool {
+	if d.storageErr != nil {
+		writeError(w, errors.New("state unavailable after rollback failure"))
+		return false
 	}
-}
-func (b *responseBuffer) Write(p []byte) (int, error) {
-	if b.status == 0 {
-		b.status = 200
-	}
-	return b.body.Write(p)
-}
-func (b *responseBuffer) flush(w http.ResponseWriter) {
-	for k, values := range b.headers {
-		for _, value := range values {
-			w.Header().Add(k, value)
-		}
-	}
-	if b.status == 0 {
-		b.status = 200
-	}
-	w.WriteHeader(b.status)
-	_, _ = w.Write(b.body.Bytes())
+	return guard == nil || guard(w, r)
 }
 
 func (d *Directory) commitState(ctx context.Context, raw []byte) error {
@@ -768,7 +851,8 @@ func (d *Directory) commitState(ctx context.Context, raw []byte) error {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return err
 	}
-	if err := persistRecords(ctx, tx, snapshot); err != nil {
+	var rows recordRows
+	if err := persistRecords(ctx, tx, snapshot, d.durableRows, &rows); err != nil {
 		return err
 	}
 	d.mu.Lock()
@@ -789,7 +873,11 @@ func (d *Directory) commitState(ctx context.Context, raw []byte) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.durableRows = &rows
+	return nil
 }
 
 // ServeStateFixturesHTTP provides local JSON seed/reset/export fixtures. It is
@@ -810,7 +898,7 @@ func (d *Directory) ServeStateFixturesHTTP(w http.ResponseWriter, r *http.Reques
 		_, _ = w.Write(raw)
 	case http.MethodPost:
 		var s stateSnapshot
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxStateBody))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&s); err != nil {
 			writeError(w, bad("invalid state fixture"))
@@ -825,7 +913,18 @@ func (d *Directory) ServeStateFixturesHTTP(w http.ResponseWriter, r *http.Reques
 			writeError(w, bad("fixture organization or version mismatch"))
 			return
 		}
+		for id, watch := range s.Watches {
+			if watch.Sequence >= maxWatchSequence {
+				writeError(w, bad(fmt.Sprintf("channel %q cannot advance its sequence", id)))
+				return
+			}
+		}
 		d.mu.Lock()
+		if d.watchesClosed {
+			d.mu.Unlock()
+			writeError(w, &apiError{status: http.StatusServiceUnavailable, text: "watch service is closed"})
+			return
+		}
 		empty := len(d.groups) == 0 && len(d.users) == 0 && len(d.orgUnits) == 0 && len(d.transfers) == 0 && len(d.spreadsheets) == 0 && len(d.activities) == 0 && len(d.watches) == 0 && len(d.driveFiles) == 0 && len(d.calendarEvents) == 0
 		if !empty && r.URL.Query().Get("reset") != "true" {
 			d.mu.Unlock()
@@ -872,12 +971,16 @@ func (d *Directory) deliverOnePending() {
 	}
 	var id int64
 	var channelID, state, generation string
-	var number uint64
-	var attempts int
+	var number, attempts sql.NullInt64
 	var payload sql.NullString
-	err := d.db.QueryRow(`SELECT o.id,o.channel_id,o.state,o.number,o.generation,o.payload,o.attempts
+	err := d.db.QueryRow(`SELECT o.id,o.channel_id,o.state,
+		CASE WHEN typeof(o.number)='integer' THEN o.number END,
+		o.generation,o.payload,CASE WHEN typeof(o.attempts)='integer' THEN o.attempts END
 	FROM outbox o WHERE o.organization=? AND o.next_attempt_at<=?
-	AND NOT EXISTS (SELECT 1 FROM outbox previous WHERE previous.organization=o.organization AND previous.channel_id=o.channel_id AND previous.generation=o.generation AND previous.id<o.id)
+	AND NOT EXISTS (SELECT 1 FROM outbox previous WHERE previous.organization=o.organization AND previous.channel_id=o.channel_id AND (previous.generation=o.generation
+		OR previous.generation='' AND o.generation='legacy:' || o.channel_id
+		OR o.generation='' AND previous.generation='legacy:' || o.channel_id)
+	AND previous.id<o.id)
 	ORDER BY o.id LIMIT 1`, d.configured, time.Now().UnixMilli()).Scan(&id, &channelID, &state, &number, &generation, &payload, &attempts)
 	if err != nil {
 		d.requestMu.Unlock()
@@ -905,21 +1008,30 @@ func (d *Directory) deliverOnePending() {
 		return
 	}
 	var body object
-	if payload.Valid && payload.String != "" {
-		if err = json.Unmarshal([]byte(payload.String), &body); err != nil {
-			d.requestMu.Unlock()
-			slog.Error("outbox payload invalid", "id", id, "error", err)
-			return
+	var invalid error
+	if !number.Valid || number.Int64 < 1 || !attempts.Valid || attempts.Int64 < 0 || attempts.Int64 == math.MaxInt64 {
+		invalid = errors.New("invalid notice number or attempt count")
+	} else if payload.Valid && payload.String != "" {
+		invalid = json.Unmarshal([]byte(payload.String), &body)
+	}
+	if invalid != nil {
+		_, deleteErr := d.db.Exec("DELETE FROM outbox WHERE id=?", id)
+		d.requestMu.Unlock()
+		if deleteErr != nil {
+			slog.Error("discard invalid outbox row failed", "id", id, "error", errors.Join(invalid, deleteErr))
+		} else {
+			slog.Error("discarded invalid outbox row", "id", id, "error", invalid)
 		}
+		return
 	}
 	// Never hold the request lock during a callback. Consumers commonly read
 	// current API state synchronously while handling a notification.
 	d.requestMu.Unlock()
-	outcome := d.sendNotice(channel, expires, notice{state: state, number: number, body: body})
+	outcome := d.sendNotice(context.Background(), channel, expires, notice{state: state, number: uint64(number.Int64), body: body})
 	if outcome == deliveryComplete {
 		_, err = d.db.Exec("DELETE FROM outbox WHERE id=?", id)
 	} else {
-		delay := min(time.Duration(1<<min(attempts, 5))*250*time.Millisecond, 5*time.Second)
+		delay := min(time.Duration(1<<min(attempts.Int64, 5))*250*time.Millisecond, 5*time.Second)
 		_, err = d.db.Exec("UPDATE outbox SET attempts=attempts+1,next_attempt_at=? WHERE id=?", time.Now().Add(delay).UnixMilli(), id)
 	}
 	if err != nil {

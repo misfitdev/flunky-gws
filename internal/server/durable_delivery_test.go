@@ -114,8 +114,69 @@ func TestOfficialWatchEventPayloads(t *testing.T) {
 			if err := json.Unmarshal(event.body, &payload); err != nil || payload.Id != user.Id || payload.PrimaryEmail != user.PrimaryEmail || payload.Kind != "admin#directory#user" || payload.Etag == user.Etag {
 				t.Fatalf("user payload=%s err=%v", event.body, err)
 			}
+			guest, err := dir.Users.CreateGuest(&directory.DirectoryUsersCreateGuestRequest{
+				Customer: "C-example.test", PrimaryGuestEmail: "guest@outside.test",
+			}).Do()
+			if err != nil {
+				t.Fatal(err)
+			}
+			event = takeNotice(t, notices, "add")
+			if err := json.Unmarshal(event.body, &payload); err != nil || payload.Id != guest.Id || payload.PrimaryEmail != guest.PrimaryEmail {
+				t.Fatalf("guest payload=%s err=%v", event.body, err)
+			}
 		})
 	}
+}
+
+func TestOfficialMemoryWatchCloseCancelsDelivery(t *testing.T) {
+	handler, closeStore, err := server.Open(t.Context(), "example.test", "", server.OIDCConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	callback := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-release:
+		}
+	}))
+	defer callback.Close()
+	defer close(release)
+	defer closeStore()
+	api, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []directory.Channel{
+		{Id: " leading", Type: "web_hook", Address: callback.URL},
+		{Id: "valid", Type: "web_hook", Address: callback.URL, Token: "trailing\t"},
+	} {
+		_, err := api.Users.Watch(&invalid).Do()
+		wantErrorCode(t, err, http.StatusBadRequest)
+	}
+	channel := &directory.Channel{Id: "valid", Type: "web_hook", Address: callback.URL}
+	if _, err := api.Users.Watch(channel).Do(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no callback started")
+	}
+	if err := closeStore(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("closing the store did not cancel its callback")
+	}
+	_, err = api.Users.Watch(channel).Do()
+	wantErrorCode(t, err, http.StatusServiceUnavailable)
 }
 
 func TestPersistentOutboxChannelIsolationAndReuse(t *testing.T) {
@@ -160,6 +221,69 @@ func TestPersistentOutboxChannelIsolationAndReuse(t *testing.T) {
 	}
 	for range 2 {
 		takeNotice(t, notices, "CREATE_GROUP")
+	}
+}
+
+func TestPersistentCorruptOutboxRowsDoNotBlockDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	srv, closeServer := openPersistentTestServer(t, path, "example.test")
+	defer closeServer()
+	notices := make(chan capturedNotice, 8)
+	callback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		notices <- capturedNotice{header: r.Header.Clone()}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer callback.Close()
+	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication()}
+	rep, err := reports.NewService(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := directory.NewService(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"corrupt-queue", "healthy-queue"} {
+		_, err := rep.Activities.Watch("all", "admin", &reports.Channel{
+			Id: id, Type: "web_hook", Address: callback.URL, Payload: true,
+		}).EventName("CREATE_GROUP").Do()
+		if err != nil {
+			t.Fatal(err)
+		}
+		takeNotice(t, notices, "sync")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA busy_timeout=1000"); err != nil {
+		t.Fatal(err)
+	}
+	// Insert both unreadable rows ahead of the next real API mutation. The
+	// worker must discard them without disabling either delivery channel.
+	if _, err := db.Exec(`INSERT INTO outbox (organization,channel_id,state,number,generation,payload)
+		SELECT organization,id,'corrupt-payload',2,json_extract(payload,'$.generation'),'{'
+		  FROM workspace_resources WHERE kind='watch' AND id='corrupt-queue'
+		UNION ALL
+		SELECT organization,id,'corrupt-number','invalid',json_extract(payload,'$.generation'),'{}'
+		  FROM workspace_resources WHERE kind='watch' AND id='corrupt-queue'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.Groups.Insert(&directory.Group{Email: "new@example.test", Name: "New"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	delivered := make(map[string]bool)
+	for range 2 {
+		header := takeNotice(t, notices, "CREATE_GROUP").header
+		delivered[header.Get("X-Goog-Channel-ID")] = true
+	}
+	if !delivered["corrupt-queue"] || !delivered["healthy-queue"] {
+		t.Fatalf("delivery only reached %v", delivered)
+	}
+	var invalid int
+	if err := db.QueryRow("SELECT count(*) FROM outbox WHERE state LIKE 'corrupt-%'").Scan(&invalid); err != nil || invalid != 0 {
+		t.Fatalf("invalid rows remaining: %d (%v)", invalid, err)
 	}
 }
 
@@ -271,5 +395,15 @@ func TestPersistentOutboxInsertFailureRollsBackResourceAndAudit(t *testing.T) {
 	var resources int
 	if err := db.QueryRow("SELECT count(*) FROM workspace_resources WHERE kind='group'").Scan(&resources); err != nil || resources != 0 {
 		t.Fatalf("database mutation survived rollback: %v", err)
+	}
+	if _, err := db.Exec("DROP TRIGGER reject_notice"); err != nil {
+		t.Fatal(err)
+	}
+	group, err := dir.Groups.Insert(&directory.Group{Email: "must-rollback@example.test", Name: "Rollback"}).Do()
+	if err != nil {
+		t.Fatalf("retry after failed outbox write: %v", err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM workspace_resources WHERE kind='group' AND id=?", group.Id).Scan(&resources); err != nil || resources != 1 {
+		t.Fatalf("retry was not durable: rows=%d err=%v", resources, err)
 	}
 }

@@ -7,12 +7,14 @@ import (
 	"time"
 )
 
-// ServeFixturesHTTP exposes only the seed and ownership readback required by
+// ServeFixturesHTTP exposes the seed, ownership readback and cleanup required by
 // the Data Transfer workflow. These routes are emulator-specific, not Drive or
 // Calendar API emulation.
 func (d *Directory) ServeFixturesHTTP(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.respondLocked(w, r, d.serveFixturesLocked)
+}
+
+func (d *Directory) serveFixturesLocked(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/_floci/fixtures/")
 	parts := strings.Split(path, "/")
 	var kind string
@@ -39,6 +41,13 @@ func (d *Directory) ServeFixturesHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			err = missing("fixture not found")
 		}
+	case len(parts) == 3 && r.Method == http.MethodDelete:
+		if items[parts[2]] != nil {
+			delete(items, parts[2])
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		err = missing("fixture not found")
 	default:
 		err = missing("fixture route not found")
 	}
