@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -9,7 +10,7 @@ import (
 )
 
 func TestPendingCodeLimitIsPerClient(t *testing.T) {
-	s := &Server{codes: make(map[string]authorizationCode)}
+	s := &Server{store: userStore{}, codes: make(map[string]authorizationCode)}
 	for i := 0; i < maxCodesPerClient; i++ {
 		if !s.saveCode(fmt.Sprint(i), authorizationCode{clientID: "one"}) {
 			t.Fatalf("code %d declined before the client limit", i)
@@ -25,6 +26,7 @@ func TestTokenCapacityDoesNotSpendCode(t *testing.T) {
 	const redirect = "http://127.0.0.1:8080/callback"
 	now := time.Now()
 	s := &Server{
+		store:        userStore{},
 		codes:        map[string]authorizationCode{"valid": {clientID: "client", redirectURI: redirect, expires: now.Add(time.Minute)}},
 		accessTokens: make(map[string]accessToken),
 	}
@@ -51,5 +53,34 @@ func TestRegistrationMustFitEscapedTokenForm(t *testing.T) {
 		}); err == nil {
 			t.Fatal("accepted credentials that cannot fit the form")
 		}
+	}
+}
+
+// userStore reports every user as active with generation 0.
+type userStore struct{ generation uint64 }
+
+func (userStore) OIDCDomain() string { return "example.test" }
+func (u userStore) OIDCUser(key string) (User, bool) {
+	return User{ID: key, Generation: u.generation}, true
+}
+func (userStore) OIDCUsers() []User                                             { return nil }
+func (userStore) LoadOIDCState(context.Context, string, string) ([]byte, error) { return nil, nil }
+func (userStore) SaveOIDCState(context.Context, string, string, []byte) error   { return nil }
+
+func TestRetiredTokensDoNotHoldCapacity(t *testing.T) {
+	const redirect = "http://127.0.0.1:8080/callback"
+	now := time.Now()
+	s := &Server{
+		store:        userStore{generation: 1},
+		codes:        map[string]authorizationCode{"valid": {clientID: "client", redirectURI: redirect, expires: now.Add(time.Minute), user: User{ID: "u", Generation: 1}}},
+		accessTokens: make(map[string]accessToken),
+	}
+	// Every live token was issued before a state import.
+	for i := 0; i < maxInFlight; i++ {
+		s.accessTokens[fmt.Sprint(i)] = accessToken{user: User{ID: "u"}, expires: now.Add(time.Hour)}
+	}
+	form := url.Values{"code": {"valid"}, "redirect_uri": {redirect}}
+	if _, problem := s.beginExchange(form, "client"); problem != "" {
+		t.Fatalf("exchange after import = %q, want success", problem)
 	}
 }

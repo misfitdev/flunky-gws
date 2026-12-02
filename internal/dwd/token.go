@@ -75,15 +75,19 @@ func (a *Authority) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := sha256.Sum256([]byte(raw))
-	token, expires, ok := a.reissue(key, now)
-	if !ok {
-		token, ok = a.issue(subject, grant.ClientID, scopes, now)
-		if !ok {
+	token, expires, renew := a.reissue(key, now)
+	if renew {
+		fresh, ok := a.issue(subject, grant.ClientID, scopes, now)
+		switch {
+		case ok:
+			a.exchanged[key] = exchangedAssertion{bearer: fresh, tokenHash: sha256.Sum256([]byte(fresh))}
+			token, expires = fresh, now.Add(tokenTTL)
+		case token != "" && expires.Sub(now) >= time.Second:
+			// At quota, a near-expiry bearer is better than a 503.
+		default:
 			oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
 			return
 		}
-		a.exchanged[key] = exchangedAssertion{bearer: token, tokenHash: sha256.Sum256([]byte(token))}
-		expires = now.Add(tokenTTL)
 	}
 	w.Header().Set("Pragma", "no-cache")
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -105,8 +109,10 @@ func assertionValid(claims assertion, now time.Time, audience string) bool {
 const minReissueLifetime = time.Minute
 
 // reissue returns the bearer an identical assertion already produced while
-// that bearer is still live. Revocation, grant changes, subject changes, and
-// expiry remove the bearer, so a replay after any of them issues a new one.
+// that bearer is still live, and whether a new bearer should be issued.
+// Revocation, grant or subject changes, and expiry remove the bearer, so a
+// replay after any of them issues a new one. A bearer near expiry is returned
+// for fallback with renew set, because OAuth clients ignore expires_in <= 0.
 func (a *Authority) reissue(key [32]byte, now time.Time) (string, time.Time, bool) {
 	prior, ok := a.exchanged[key]
 	if !ok {
@@ -116,25 +122,19 @@ func (a *Authority) reissue(key [32]byte, now time.Time) (string, time.Time, boo
 				delete(a.exchanged, hash)
 			}
 		}
-		return "", time.Time{}, false
+		return "", time.Time{}, true
 	}
 	token, live := a.tokens[prior.tokenHash]
-	if !live {
+	if !live || !now.Before(token.Expires) {
 		delete(a.exchanged, key)
-		return "", time.Time{}, false
+		return "", time.Time{}, true
 	}
 	subject, active := a.store.DWDSubject(token.SubjectID)
 	if !active || !token.current(subject) {
 		delete(a.tokens, prior.tokenHash)
 		delete(a.exchanged, key)
-		return "", time.Time{}, false
+		return "", time.Time{}, true
 	}
-	// OAuth clients ignore expires_in <= 0 and would cache a bearer about to
-	// expire. Issue a fresh one instead, but leave the old bearer valid for
-	// callers that already hold it.
-	if token.Expires.Sub(now) < minReissueLifetime {
-		delete(a.exchanged, key)
-		return "", time.Time{}, false
-	}
-	return prior.bearer, token.Expires, true
+	// The old bearer stays valid for callers that already hold it.
+	return prior.bearer, token.Expires, token.Expires.Sub(now) < minReissueLifetime
 }

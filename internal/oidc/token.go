@@ -91,6 +91,7 @@ func (s *Server) authenticateClient(r *http.Request, form url.Values) (string, b
 // beginExchange claims the code and reserves capacity in one critical
 // section. A temporary capacity failure leaves the code available for retry.
 func (s *Server) beginExchange(form url.Values, clientID string) (authorizationCode, string) {
+	s.reclaimRetired()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -195,4 +196,47 @@ func (s *Server) userInfo(w http.ResponseWriter, r *http.Request) {
 // was issued to. Profile fields may change; identity and lifecycle may not.
 func sameSubject(current, issued User) bool {
 	return current.Email == issued.Email && current.Epoch == issued.Epoch && current.Generation == issued.Generation
+}
+
+// reclaimRetired removes codes and tokens whose account changed or whose
+// Workspace state was replaced; they never become valid again and must not
+// hold capacity until expiry. It runs only near capacity and never holds s.mu
+// while calling the store, because admin fixture routes take the Workspace
+// request lock before s.mu.
+func (s *Server) reclaimRetired() {
+	s.mu.Lock()
+	if len(s.codes) < maxInFlight && len(s.accessTokens)+s.exchanging < maxInFlight {
+		s.mu.Unlock()
+		return
+	}
+	users := map[string]User{}
+	for _, code := range s.codes {
+		users[code.user.ID] = code.user
+	}
+	for _, token := range s.accessTokens {
+		users[token.user.ID] = token.user
+	}
+	s.mu.Unlock()
+	live := make(map[string]User, len(users))
+	for id := range users {
+		if user, active := s.store.OIDCUser(id); active {
+			live[id] = user
+		}
+	}
+	retired := func(user User) bool {
+		current, ok := live[user.ID]
+		return !ok || !sameSubject(current, user)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, code := range s.codes {
+		if retired(code.user) {
+			delete(s.codes, id)
+		}
+	}
+	for id, token := range s.accessTokens {
+		if retired(token.user) {
+			delete(s.accessTokens, id)
+		}
+	}
 }

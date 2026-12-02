@@ -132,6 +132,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) saveCode(id string, code authorizationCode) bool {
+	s.reclaimRetired()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
