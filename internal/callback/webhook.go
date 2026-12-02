@@ -23,6 +23,9 @@ var nonPublicRanges = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("fec0::/10"),
+	// SIIT IPv4-translated addresses (RFC 7915) reach IPv4 hosts through a
+	// translator; Unmap does not normalize this prefix.
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
 }
 
 func configuredHost(host string) bool {
@@ -50,7 +53,9 @@ func AllowedWebhook(target *url.URL) bool {
 }
 
 func allowedAddress(host string, ip netip.Addr) bool {
-	ip = ip.Unmap()
+	// Prefix.Contains is false for any zoned address, which would let a
+	// scoped literal such as fec0::1%eth0 skip every deny range.
+	ip = ip.Unmap().WithZone("")
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return false
 	}

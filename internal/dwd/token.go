@@ -1,6 +1,7 @@
 package dwd
 
 import (
+	"crypto/sha256"
 	"net/http"
 	"slices"
 	"strings"
@@ -73,14 +74,20 @@ func (a *Authority) exchange(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant")
 		return
 	}
-	token, ok := a.issue(subject, grant.ClientID, scopes, now)
+	key := sha256.Sum256([]byte(raw))
+	token, expires, ok := a.reissue(key, now)
 	if !ok {
-		oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
-		return
+		token, ok = a.issue(subject, grant.ClientID, scopes, now)
+		if !ok {
+			oauthError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
+			return
+		}
+		a.exchanged[key] = exchangedAssertion{bearer: token, tokenHash: sha256.Sum256([]byte(token))}
+		expires = now.Add(tokenTTL)
 	}
 	w.Header().Set("Pragma", "no-cache")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": token, "token_type": "Bearer", "expires_in": int(tokenTTL.Seconds()),
+		"access_token": token, "token_type": "Bearer", "expires_in": int(expires.Sub(now).Seconds()),
 	})
 }
 
@@ -93,4 +100,31 @@ func assertionValid(claims assertion, now time.Time, audience string) bool {
 	return !issued.After(now.Add(30*time.Second)) && now.Before(expires) &&
 		expires.After(issued) && expires.Sub(issued) <= time.Hour &&
 		(claims.NotBefore == nil || !claims.NotBefore.Time().After(now))
+}
+
+const minReissueLifetime = time.Minute
+
+// reissue returns the bearer an identical assertion already produced while
+// that bearer is still live. Revocation, grant changes, subject changes, and
+// expiry remove the bearer, so a replay after any of them issues a new one.
+func (a *Authority) reissue(key [32]byte, now time.Time) (string, time.Time, bool) {
+	for hash, prior := range a.exchanged {
+		if token, live := a.tokens[prior.tokenHash]; !live || !now.Before(token.Expires) {
+			delete(a.exchanged, hash)
+		}
+	}
+	prior, ok := a.exchanged[key]
+	if !ok {
+		return "", time.Time{}, false
+	}
+	token := a.tokens[prior.tokenHash]
+	subject, active := a.store.DWDSubject(token.SubjectID)
+	// OAuth clients ignore expires_in <= 0 and would cache a bearer about to
+	// expire, so a bearer near expiry is not handed out again.
+	if !active || !token.current(subject) || token.Expires.Sub(now) < minReissueLifetime {
+		delete(a.tokens, prior.tokenHash)
+		delete(a.exchanged, key)
+		return "", time.Time{}, false
+	}
+	return prior.bearer, token.Expires, true
 }

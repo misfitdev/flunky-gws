@@ -34,6 +34,11 @@ type Subject struct {
 	ID    string
 	Email string
 	Admin bool
+	// Epoch changes when the subject is deactivated or renamed, and Generation
+	// when Workspace state is replaced. A token issued under different values
+	// is never valid again.
+	Epoch      uint64
+	Generation uint64
 }
 
 type Store interface {
@@ -54,12 +59,28 @@ type Authority struct {
 	grants   map[string]registeredGrant
 	accounts map[string]string
 	tokens   map[[32]byte]accessToken
+	// exchanged maps an assertion hash to the bearer it produced. Holding the
+	// bearer here exposes nothing beyond the assertion that already yields it.
+	exchanged map[[32]byte]exchangedAssertion
+}
+
+type exchangedAssertion struct {
+	bearer    string
+	tokenHash [32]byte
+}
+
+// current reports whether the token was issued under the subject's present
+// identity: same primary email, credential epoch, and state generation.
+func (t accessToken) current(subject Subject) bool {
+	return subject.Email == t.PrimaryEmail && subject.Epoch == t.SubjectEpoch && subject.Generation == t.Generation
 }
 
 type accessToken struct {
 	ClientID     string
 	SubjectID    string
 	PrimaryEmail string
+	SubjectEpoch uint64
+	Generation   uint64
 	Scopes       []string
 	Expires      time.Time
 }
@@ -75,7 +96,7 @@ func New(ctx context.Context, store Store, config Config) (*Authority, error) {
 	}
 	a := &Authority{
 		store: store, tokenURL: config.TokenURL, admin: sha256.Sum256([]byte(config.AdminToken)), now: time.Now,
-		grants: make(map[string]registeredGrant), accounts: make(map[string]string), tokens: make(map[[32]byte]accessToken),
+		grants: make(map[string]registeredGrant), accounts: make(map[string]string), tokens: make(map[[32]byte]accessToken), exchanged: make(map[[32]byte]exchangedAssertion),
 	}
 	grants, err := store.LoadDWDGrants(ctx)
 	if err != nil {
@@ -117,7 +138,7 @@ func (a *Authority) Authorize(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	subject, active := a.store.DWDSubject(token.SubjectID)
-	if !active || subject.Email != token.PrimaryEmail {
+	if !active || !token.current(subject) {
 		delete(a.tokens, hash)
 		bearerError(w, http.StatusUnauthorized, "Delegated subject is unavailable")
 		return false
@@ -162,7 +183,7 @@ func (a *Authority) issue(subject Subject, clientID string, scopes []string, now
 				continue
 			}
 			current, active := a.store.DWDSubject(token.SubjectID)
-			if !active || current.Email != token.PrimaryEmail {
+			if !active || !token.current(current) {
 				delete(a.tokens, hash)
 				continue
 			}
@@ -176,7 +197,7 @@ func (a *Authority) issue(subject Subject, clientID string, scopes []string, now
 	}
 	bearer := "fgws-dwd-" + rand.Text() + rand.Text()
 	a.tokens[sha256.Sum256([]byte(bearer))] = accessToken{
-		ClientID: clientID, SubjectID: subject.ID, PrimaryEmail: subject.Email, Scopes: scopes, Expires: now.Add(tokenTTL),
+		ClientID: clientID, SubjectID: subject.ID, PrimaryEmail: subject.Email, SubjectEpoch: subject.Epoch, Generation: subject.Generation, Scopes: scopes, Expires: now.Add(tokenTTL),
 	}
 	return bearer, true
 }

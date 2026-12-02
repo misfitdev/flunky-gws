@@ -103,8 +103,16 @@ func (s *Server) beginExchange(form url.Values, clientID string) (authorizationC
 		delete(s.codes, id)
 		return authorizationCode{}, "invalid_grant"
 	}
-	if code.clientID != clientID || code.redirectURI != form.Get("redirect_uri") ||
-		!validRedirect(code.redirectURI) || !proofMatches(code, form.Get("code_verifier")) {
+	// Another authenticated client cannot redeem this code, so it must not be
+	// able to spend it either.
+	if code.clientID != clientID {
+		return authorizationCode{}, "invalid_grant"
+	}
+	if code.redirectURI != form.Get("redirect_uri") || !validRedirect(code.redirectURI) || !proofMatches(code, form.Get("code_verifier")) {
+		// A failed redemption by the code's own client spends it so a leaked
+		// code cannot be retried against the verifier (RFC 9700 section 4.5).
+		// Capacity failures below leave it redeemable.
+		delete(s.codes, id)
 		return authorizationCode{}, "invalid_grant"
 	}
 	if len(s.accessTokens)+s.exchanging >= maxInFlight {
@@ -175,7 +183,7 @@ func (s *Server) userInfo(w http.ResponseWriter, r *http.Request) {
 
 	if ok {
 		if user, active := s.store.OIDCUser(token.user.ID); active && user.Email == token.user.Email {
-			writeJSON(w, http.StatusOK, s.identityClaims(token.user, token.scopes))
+			writeJSON(w, http.StatusOK, s.identityClaims(user, token.scopes))
 			return
 		}
 	}
