@@ -49,7 +49,7 @@ func (d *Directory) orgUnitsRoute(r *http.Request, path []string) (any, int, err
 	}
 	switch r.Method {
 	case http.MethodGet:
-		return clone(unit.data), 200, nil
+		return d.orgUnitView(customerID, unit.data), 200, nil
 	case http.MethodPut, http.MethodPatch:
 		if unitPath == "/" {
 			return nil, 0, bad("the root organizational unit cannot be changed")
@@ -112,10 +112,34 @@ func (d *Directory) insertOrgUnit(r *http.Request, customerID string) (any, int,
 	}
 	unit := &record{data: data, customer: customerID}
 	d.orgUnits[customerID][path] = unit
-	return clone(data), 200, nil
+	return d.orgUnitView(customerID, data), 200, nil
+}
+
+// orgUnitView derives the synthetic root's ID for top-level units so SQLite
+// never stores a parent relation to a record that may not exist.
+func (d *Directory) orgUnitView(customerID string, data object) object {
+	return orgUnitViewWithRoot(data, func() string { return d.rootOrgUnitID(customerID) })
+}
+
+// orgUnitViewWithRoot derives a top-level unit's parent ID from the root. A
+// stored root may itself carry parentOrgUnitPath "/", so it is excluded.
+func orgUnitViewWithRoot(data object, rootID func() string) object {
+	view := clone(data)
+	if str(view, "orgUnitPath") != "/" && str(view, "parentOrgUnitPath") == "/" && str(view, "parentOrgUnitId") == "" {
+		view["parentOrgUnitId"] = rootID()
+	}
+	return view
 }
 
 func (d *Directory) listOrgUnits(r *http.Request, customerID string) (any, int, error) {
+	// rootOrgUnitID scans every unit, so resolve it at most once per list.
+	var root string
+	rootID := func() string {
+		if root == "" {
+			root = d.rootOrgUnitID(customerID)
+		}
+		return root
+	}
 	q := r.URL.Query()
 	key := q.Get("orgUnitPath")
 	parent := cleanOrgPath(key)
@@ -141,16 +165,16 @@ func (d *Directory) listOrgUnits(r *http.Request, customerID string) (any, int, 
 	for path, unit := range d.orgUnits[customerID] {
 		if path == parent {
 			if mode == "allIncludingParent" {
-				items = append(items, clone(unit.data))
+				items = append(items, orgUnitViewWithRoot(unit.data, rootID))
 			}
 			continue
 		}
 		if mode == "children" {
 			if str(unit.data, "parentOrgUnitPath") == parent {
-				items = append(items, clone(unit.data))
+				items = append(items, orgUnitViewWithRoot(unit.data, rootID))
 			}
 		} else if strings.HasPrefix(path, strings.TrimRight(parent, "/")+"/") {
-			items = append(items, clone(unit.data))
+			items = append(items, orgUnitViewWithRoot(unit.data, rootID))
 		}
 	}
 	sortItems(items, "orgUnitPath", false)
@@ -232,7 +256,7 @@ func (d *Directory) changeOrgUnit(r *http.Request, customerID, path string, unit
 			}
 		}
 	}
-	return clone(unit.data), 200, nil
+	return d.orgUnitView(customerID, unit.data), 200, nil
 }
 
 func (d *Directory) deleteOrgUnit(customerID, path string) (any, int, error) {

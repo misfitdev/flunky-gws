@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
 
 func (d *Directory) batchUpdateSpreadsheet(r *http.Request, id string) (any, int, error) {
@@ -81,15 +83,20 @@ func (d *Directory) batchUpdateSpreadsheet(r *http.Request, id string) (any, int
 		}
 		replies = append(replies, object{"addChart": object{"chart": added}})
 	}
-	d.spreadsheets[id] = &staged
 	result := object{"spreadsheetId": id, "replies": replies}
 	if body["includeSpreadsheetInResponse"] == true {
-		if body["responseIncludeGridData"] == true {
-			result["updatedSpreadsheet"] = staged.responseWithGrid()
+		if body["responseIncludeGridData"] == true && responsefields.Selects(r, "updatedSpreadsheet", "sheets", "data") {
+			// Build before committing so a refused response leaves no change.
+			updated, err := staged.responseWithGrid()
+			if err != nil {
+				return nil, 0, err
+			}
+			result["updatedSpreadsheet"] = updated
 		} else {
 			result["updatedSpreadsheet"] = staged.response()
 		}
 	}
+	d.spreadsheets[id] = &staged
 	return result, 200, nil
 }
 

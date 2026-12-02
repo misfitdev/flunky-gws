@@ -16,6 +16,10 @@ func (d *Directory) ServeCloudIdentityHTTP(w http.ResponseWriter, r *http.Reques
 }
 
 func (d *Directory) serveCloudIdentityLocked(w http.ResponseWriter, r *http.Request) {
+	if err := responseFormat(r, "media", "proto"); err != nil {
+		writeServiceError(w, err)
+		return
+	}
 	var result any
 	status := http.StatusOK
 	var err error

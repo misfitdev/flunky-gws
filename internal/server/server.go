@@ -13,7 +13,8 @@ import (
 
 // Handler creates an isolated in-memory Workspace API server.
 func Handler() http.Handler {
-	return withHealth(directory.BufferRequestBody(handler(directory.New(), false)))
+	store := directory.New()
+	return withHealth(directory.BufferRequestBody(store.PersistedHTTP(handler(store, false))))
 }
 
 type OIDCConfig struct {
@@ -39,7 +40,15 @@ func Open(ctx context.Context, domain, path string, config OIDCConfig) (http.Han
 	return OpenWithAuth(ctx, domain, path, config, nil)
 }
 
-func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, delegated *dwd.Config) (http.Handler, func() error, error) {
+// Option adjusts server behavior at startup.
+type Option func(*directory.Directory)
+
+// WithoutMemoryRollback disables the per-write state snapshot in memory mode.
+func WithoutMemoryRollback() Option {
+	return func(d *directory.Directory) { d.DisableMemoryRollback() }
+}
+
+func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, delegated *dwd.Config, options ...Option) (http.Handler, func() error, error) {
 	var store *directory.Directory
 	var err error
 	if path == "" {
@@ -50,6 +59,9 @@ func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, d
 	if err != nil {
 		return nil, nil, err
 	}
+	for _, option := range options {
+		option(store)
+	}
 	handler := handler(store, delegated != nil)
 	var authority *dwd.Authority
 	if delegated != nil {
@@ -59,10 +71,7 @@ func OpenWithAuth(ctx context.Context, domain, path string, config OIDCConfig, d
 		}
 		handler = store.GuardedHTTP(handler, authority.Authorize)
 	} else {
-		if path != "" {
-			handler = store.PersistedHTTP(handler)
-		}
-		handler = directory.BufferRequestBody(handler)
+		handler = directory.BufferRequestBody(store.PersistedHTTP(handler))
 	}
 	if config.Issuer != "" {
 		issuer, err := oidc.New(ctx, store, config.Issuer, config.Clients)

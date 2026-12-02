@@ -97,6 +97,10 @@ func TestPersistentRejectsCorruptImportsWithoutChangingState(t *testing.T) {
 		"ownerUserId": user.Id, "startTime": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 		"private": false, "primaryCalendar": true, "hasGuestOrResource": true,
 	})
+	drive := fixtureRequest(t, http.MethodPost, srv.URL+"/_floci/fixtures/drive/files", map[string]any{"ownerUserId": user.Id, "shared": false})
+	if _, err := dir.Users.Update(user.Id, &directory.User{OrgUnitPath: unit.OrgUnitPath}).Do(); err != nil {
+		t.Fatal(err)
+	}
 	spreadsheet := func(s map[string]any) map[string]any {
 		return s["spreadsheets"].(map[string]any)[sheet.SpreadsheetId].(map[string]any)
 	}
@@ -151,6 +155,32 @@ func TestPersistentRejectsCorruptImportsWithoutChangingState(t *testing.T) {
 		}},
 		{"invalid calendar time", func(s map[string]any) {
 			s["calendarEvents"].(map[string]any)[event["id"].(string)].(map[string]any)["startTime"] = "invalid"
+		}},
+		{"drive file without sharing state", func(s map[string]any) {
+			delete(s["driveFiles"].(map[string]any)[drive["id"].(string)].(map[string]any), "shared")
+		}},
+		{"drive file identity mismatch", func(s map[string]any) {
+			s["driveFiles"].(map[string]any)[drive["id"].(string)].(map[string]any)["id"] = "other"
+		}},
+		{"calendar event with non-boolean eligibility", func(s map[string]any) {
+			s["calendarEvents"].(map[string]any)[event["id"].(string)].(map[string]any)["primaryCalendar"] = "true"
+		}},
+		{"user in missing organizational unit", func(s map[string]any) {
+			s["users"].(map[string]any)[user.Id].(map[string]any)["data"].(map[string]any)["orgUnitPath"] = "/Missing"
+		}},
+		{"organizational unit with missing parent", func(s map[string]any) {
+			units := s["orgUnits"].(map[string]any)["C-example.test"].(map[string]any)
+			units[unit.OrgUnitPath].(map[string]any)["data"].(map[string]any)["parentOrgUnitId"] = "id:missing"
+		}},
+		{"watch ID with surrounding space", func(s map[string]any) {
+			s["watches"] = map[string]any{" padded": map[string]any{
+				"channel": map[string]any{"id": " padded", "address": "http://127.0.0.1/hook"}, "kind": "reports",
+			}}
+		}},
+		{"watch token with surrounding space", func(s map[string]any) {
+			s["watches"] = map[string]any{"padded": map[string]any{
+				"channel": map[string]any{"id": "padded", "address": "http://127.0.0.1/hook", "token": "secret "}, "kind": "reports",
+			}}
 		}},
 		{"exhausted watch sequence", func(s map[string]any) {
 			s["watches"] = map[string]any{"exhausted": map[string]any{
@@ -232,7 +262,7 @@ func TestOfficialDirectoryImportedRootIsReadOnly(t *testing.T) {
 		"version": 1, "organization": "example.test", "primary": "example.test",
 		"orgUnits": map[string]any{"C-example.test": map[string]any{"/": map[string]any{
 			"customer": "C-example.test",
-			"data":     map[string]any{"orgUnitId": "id:legacy-root", "orgUnitPath": "/", "name": "Root"},
+			"data":     map[string]any{"orgUnitId": "id:legacy-root", "orgUnitPath": "/", "parentOrgUnitPath": "/", "name": "Root"},
 		}}},
 	})
 	api, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
@@ -243,8 +273,12 @@ func TestOfficialDirectoryImportedRootIsReadOnly(t *testing.T) {
 	wantErrorCode(t, err, http.StatusBadRequest)
 	wantErrorCode(t, api.Orgunits.Delete("my_customer", "id:legacy-root").Do(), http.StatusBadRequest)
 	got, err := api.Orgunits.Get("my_customer", "id:legacy-root").Do()
-	if err != nil || got.OrgUnitPath != "/" || got.Name != "Root" {
+	if err != nil || got.OrgUnitPath != "/" || got.Name != "Root" || got.ParentOrgUnitId != "" {
 		t.Fatalf("root changed after rejected operations: %#v (%v)", got, err)
+	}
+	listed, err := api.Orgunits.List("my_customer").Type("allIncludingParent").Do()
+	if err != nil || len(listed.OrganizationUnits) != 1 || listed.OrganizationUnits[0].ParentOrgUnitId != "" {
+		t.Fatalf("listed root reports a parent: %#v (%v)", listed, err)
 	}
 }
 
@@ -287,4 +321,55 @@ func TestOfficialDirectoryRootIDSurvivesLegacyCollisionRemoval(t *testing.T) {
 	}
 	_, err = api.Orgunits.Get("my_customer", legacyID).Do()
 	wantErrorCode(t, err, http.StatusNotFound)
+}
+
+func TestPersistentLegacyFixturesWithoutOptionalFlagsStillOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.db")
+	srv, closeServer := openPersistentTestServer(t, path, "example.test")
+	dir, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := dir.Users.Insert(&directory.User{PrimaryEmail: "owner@example.test", Password: "test-only-password",
+		Name: &directory.UserName{GivenName: "Owner", FamilyName: "User"}}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureRequest(t, http.MethodPost, srv.URL+"/_floci/fixtures/drive/files", map[string]any{"ownerUserId": owner.Id, "shared": true})
+	fixtureRequest(t, http.MethodPost, srv.URL+"/_floci/fixtures/calendar/events", map[string]any{"ownerUserId": owner.Id,
+		"startTime": time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "private": false, "primaryCalendar": true, "hasGuestOrResource": false})
+	state := fixtureRequest(t, http.MethodGet, srv.URL+"/_floci/state", nil)
+	// Earlier versions imported fixtures without the optional flags.
+	for _, kind := range []string{"driveFiles", "calendarEvents"} {
+		for _, item := range state[kind].(map[string]any) {
+			for _, key := range []string{"failTransfer", "hasResource", "resourceReleased"} {
+				delete(item.(map[string]any), key)
+			}
+		}
+	}
+	importState := func(snapshot map[string]any) int {
+		raw, _ := json.Marshal(snapshot)
+		resp, err := http.Post(srv.URL+"/_floci/state?reset=true", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := importState(state); code != http.StatusOK {
+		t.Fatalf("legacy fixture import = %d", code)
+	}
+	closeServer()
+	srv, closeServer = openPersistentTestServer(t, path, "example.test")
+	defer closeServer()
+	reopened := fixtureRequest(t, http.MethodGet, srv.URL+"/_floci/state", nil)
+	if len(reopened["driveFiles"].(map[string]any)) != 1 || len(reopened["calendarEvents"].(map[string]any)) != 1 {
+		t.Fatalf("fixtures after restart: %v %v", reopened["driveFiles"], reopened["calendarEvents"])
+	}
+	for _, item := range reopened["driveFiles"].(map[string]any) {
+		item.(map[string]any)["failTransfer"] = "yes"
+	}
+	if code := importState(reopened); code != http.StatusBadRequest {
+		t.Fatalf("non-boolean optional flag import = %d, want 400", code)
+	}
 }

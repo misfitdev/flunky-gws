@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"strings"
+
+	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
 
 type spreadsheetRecord struct {
@@ -133,8 +135,9 @@ func (d *Directory) serveSheetsLocked(w http.ResponseWriter, r *http.Request) {
 			if sheet := d.spreadsheets[rest]; sheet != nil {
 				if len(r.URL.Query()["ranges"]) > 0 {
 					err = unsupported("spreadsheet get range filtering is not implemented")
-				} else if r.URL.Query().Get("includeGridData") == "true" {
-					result, status = sheet.responseWithGrid(), http.StatusOK
+				} else if r.URL.Query().Get("includeGridData") == "true" && responsefields.Selects(r, "sheets", "data") {
+					result, err = sheet.responseWithGrid()
+					status = http.StatusOK
 				} else {
 					result, status = sheet.response(), http.StatusOK
 				}

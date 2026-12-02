@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -405,5 +408,64 @@ func TestPersistentOutboxInsertFailureRollsBackResourceAndAudit(t *testing.T) {
 	}
 	if err := db.QueryRow("SELECT count(*) FROM workspace_resources WHERE kind='group' AND id=?", group.Id).Scan(&resources); err != nil || resources != 1 {
 		t.Fatalf("retry was not durable: rows=%d err=%v", resources, err)
+	}
+}
+
+func TestOfficialMemoryWatchSurvivesFailedWritesDuringDelivery(t *testing.T) {
+	handler, closeStore, err := server.Open(t.Context(), "example.test", "", server.OIDCConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore()
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	var mu sync.Mutex
+	var states []string
+	var attempts atomic.Int32
+	failedFirst := make(chan struct{})
+	callback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Fail the first sync attempt so the worker retries, re-reading its
+		// registration without a queue receive, while writes roll back.
+		if attempts.Add(1) == 1 {
+			close(failedFirst)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		mu.Lock()
+		states = append(states, r.Header.Get("X-Goog-Resource-State"))
+		mu.Unlock()
+	}))
+	defer callback.Close()
+	api, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Users.Watch(&directory.Channel{Id: "busy", Type: "web_hook", Address: callback.URL}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	<-failedFirst
+	// Each rejected insert rolls state back while the worker waits to retry.
+	for i := range 20 {
+		_, err := api.Users.Insert(&directory.User{PrimaryEmail: fmt.Sprintf("bad%d@example.test", i)}).Do()
+		wantErrorCode(t, err, http.StatusBadRequest)
+	}
+	if _, err := api.Users.Insert(&directory.User{
+		PrimaryEmail: "kept@example.test", Password: "test-only-password",
+		Name: &directory.UserName{GivenName: "Kept", FamilyName: "User"},
+	}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		got := slices.Clone(states)
+		mu.Unlock()
+		if slices.Equal(got, []string{"sync", "add"}) {
+			return
+		}
+		if len(got) > 2 || time.Now().After(deadline) {
+			t.Fatalf("delivered states = %v, want [sync add]", got)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

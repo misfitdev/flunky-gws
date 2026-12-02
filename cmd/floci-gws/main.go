@@ -69,6 +69,14 @@ func run() error {
 	default:
 		return errors.New("FLOCI_GWS_STORAGE_MODE must be memory or sqlite")
 	}
+	var options []server.Option
+	switch os.Getenv("FLOCI_GWS_MEMORY_ROLLBACK") {
+	case "", "on":
+	case "off":
+		options = append(options, server.WithoutMemoryRollback())
+	default:
+		return errors.New("FLOCI_GWS_MEMORY_ROLLBACK must be on or off")
+	}
 	oidc := server.OIDCConfig{Issuer: os.Getenv("FLOCI_GWS_OIDC_ISSUER")}
 	if raw := os.Getenv("FLOCI_GWS_OIDC_CLIENTS"); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &oidc.Clients); err != nil {
@@ -76,7 +84,7 @@ func run() error {
 		}
 	}
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
-	handler, closeStore, err := server.OpenWithAuth(startupCtx, os.Getenv("FLOCI_GWS_DOMAIN"), path, oidc, delegation)
+	handler, closeStore, err := server.OpenWithAuth(startupCtx, os.Getenv("FLOCI_GWS_DOMAIN"), path, oidc, delegation, options...)
 	cancelStartup()
 	if err != nil {
 		return fmt.Errorf("initialize state: %w", err)

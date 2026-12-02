@@ -2,8 +2,11 @@ package server_test
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,6 +56,69 @@ func TestOfficialReportsFilteredPagination(t *testing.T) {
 		}
 		token = page.NextPageToken
 	}
+}
+
+func TestOfficialReportsPageTokenStableAcrossNewActivity(t *testing.T) {
+	srv, closeServer := openPersistentTestServer(t, filepath.Join(t.TempDir(), "reports.db"), "example.test")
+	defer closeServer()
+	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication()}
+	dir, err := directory.NewService(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := reports.NewService(t.Context(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(name string) {
+		t.Helper()
+		if _, err := dir.Groups.Insert(&directory.Group{Email: name + "@example.test", Name: name}).Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	groupEmail := func(activity *reports.Activity) string {
+		for _, parameter := range activity.Events[0].Parameters {
+			if parameter.Name == "GROUP_EMAIL" {
+				return parameter.Value
+			}
+		}
+		return ""
+	}
+	for _, name := range []string{"oldest", "middle", "newest"} {
+		create(name)
+	}
+	var seen []string
+	token := ""
+	for page := 0; page < 10; page++ {
+		result, err := api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).PageToken(token).Do()
+		if err != nil || len(result.Items) != 1 {
+			t.Fatalf("page %d: %#v (%v)", page, result, err)
+		}
+		seen = append(seen, groupEmail(result.Items[0]))
+		if result.NextPageToken == "" {
+			break
+		}
+		token = result.NextPageToken
+		if page == 0 {
+			create("concurrent")
+		}
+	}
+	want := []string{"newest@example.test", "middle@example.test", "oldest@example.test"}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("pages = %v, want %v", seen, want)
+	}
+	_, err = api.Activities.List("all", "admin").PageToken("bm90LWEtc2VxdWVuY2U").Do()
+	wantErrorCode(t, err, http.StatusBadRequest)
+	// base64("2"): an offset token from an earlier emulator version.
+	_, err = api.Activities.List("all", "admin").PageToken("Mg").Do()
+	wantErrorCode(t, err, http.StatusBadRequest)
+	// A well-formed cursor that names no activity in this history.
+	_, err = api.Activities.List("all", "admin").PageToken(base64.RawURLEncoding.EncodeToString([]byte("after:999999"))).Do()
+	wantErrorCode(t, err, http.StatusBadRequest)
+	_, err = api.Activities.List("all", "admin").DeviceFilter(`deviceType="ANDROID"`).Do()
+	wantErrorCode(t, err, http.StatusNotImplemented)
+	_, err = api.Activities.List("all", "admin").AgentInfoFilter(`agentId="agent"`).Do()
+	wantErrorCode(t, err, http.StatusNotImplemented)
 }
 
 func noticeServer(t *testing.T) (*httptest.Server, <-chan http.Header) {

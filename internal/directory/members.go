@@ -273,10 +273,14 @@ func (d *Directory) listMembers(r *http.Request, group *record) (any, int, error
 	seenEmails := map[string]bool{}
 	add := func(member *record) {
 		address := strings.ToLower(str(member.data, "email"))
-		if seenEmails[address] || len(roles) > 0 && !roles[str(member.data, "role")] {
+		if seenEmails[address] {
 			return
 		}
+		// Mark before filtering so a direct membership shadows derived roles.
 		seenEmails[address] = true
+		if len(roles) > 0 && !roles[str(member.data, "role")] {
+			return
+		}
 		data := clone(member.data)
 		delete(data, "delivery_settings")
 		items = append(items, data)

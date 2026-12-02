@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -59,6 +60,12 @@ func (d *Directory) serveSettingsLocked(w http.ResponseWriter, r *http.Request) 
 		writeError(w, bad("Missing/Invalid attribute value: id"))
 		return
 	}
+	// Discovery defaults alt to atom, but the generated client always sends
+	// json. Requests that omit alt therefore still receive JSON here.
+	if err := responseFormat(r, "atom"); err != nil {
+		writeError(w, err)
+		return
+	}
 	group, err := d.lookup("group", key)
 	if err != nil {
 		writeError(w, missing("A system error has occurred"))
@@ -106,6 +113,39 @@ var groupSettingIgnored = map[string]bool{
 	"whoCanMoveTopicsOut": true, "whoCanPostAnnouncements": true,
 	"whoCanTakeTopics": true, "whoCanUnassignTopic": true,
 	"whoCanUnmarkFavoriteReplyOnAnyTopic": true,
+}
+
+// responseFormat permits only alt=json and a boolean prettyPrint. Other alt
+// formats listed by the API's discovery document return 501; unlisted values
+// return 400.
+func responseFormat(r *http.Request, documented ...string) error {
+	// URL.Query drops pairs with invalid escapes, which would hide a malformed
+	// alt or prettyPrint. Other parameters are left to the handler.
+	params := url.Values{}
+	for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
+		rawKey, rawValue, _ := strings.Cut(pair, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil || key != "alt" && key != "prettyPrint" {
+			continue
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			return bad("invalid " + key + " parameter encoding")
+		}
+		params[key] = append(params[key], value)
+	}
+	// Discovery types prettyPrint as boolean; the generated client sends false.
+	if pretty, present := params["prettyPrint"]; present && (len(pretty) != 1 || pretty[0] != "true" && pretty[0] != "false") {
+		return bad("invalid prettyPrint parameter")
+	}
+	alt, present := params["alt"]
+	if !present || len(alt) == 1 && alt[0] == "json" {
+		return nil
+	}
+	if len(alt) == 1 && slices.Contains(documented, alt[0]) {
+		return unsupported("alt=" + alt[0] + " responses are not implemented")
+	}
+	return bad("invalid alt parameter")
 }
 
 func settingBadRequest(message string) error {

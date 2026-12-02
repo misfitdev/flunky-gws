@@ -1,6 +1,7 @@
 package directory
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +47,7 @@ type storedRecord struct {
 	Photo              object                   `json:"photo"`
 	Settings           object                   `json:"settings"`
 	SettingsNormalized bool                     `json:"settingsNormalized,omitempty"`
+	CredentialEpoch    uint64                   `json:"credentialEpoch,omitempty"`
 	Labels             map[string]string        `json:"labels"`
 	CreatedAt          string                   `json:"createdAt,omitempty"`
 	UpdatedAt          string                   `json:"updatedAt,omitempty"`
@@ -110,7 +113,7 @@ func storeRecord(r *record) *storedRecord {
 		m[id] = storeRecord(member)
 	}
 	return &storedRecord{Data: r.data, Domain: r.domain, Customer: r.customer, Aliases: r.aliases, Deleted: r.deleted, Members: m,
-		Photo: r.photo, Settings: r.settings, SettingsNormalized: r.settingsNormalized, Labels: r.labels, CreatedAt: r.createdAt, UpdatedAt: r.updatedAt}
+		Photo: r.photo, Settings: r.settings, SettingsNormalized: r.settingsNormalized, CredentialEpoch: r.credentialEpoch, Labels: r.labels, CreatedAt: r.createdAt, UpdatedAt: r.updatedAt}
 }
 
 func restoreRecord(s *storedRecord) *record {
@@ -126,7 +129,7 @@ func restoreRecord(s *storedRecord) *record {
 	normalized := s.SettingsNormalized || s.Settings != nil &&
 		(str(s.Settings, "whoCanMarkFavoriteReplyOnOwnTopic") != "NONE" || str(s.Settings, "whoCanAssistContent") == "NONE")
 	return &record{data: s.Data, domain: s.Domain, customer: s.Customer, aliases: s.Aliases, deleted: s.Deleted, members: m,
-		photo: s.Photo, settings: s.Settings, settingsNormalized: normalized, labels: s.Labels, createdAt: s.CreatedAt, updatedAt: s.UpdatedAt}
+		photo: s.Photo, settings: s.Settings, settingsNormalized: normalized, credentialEpoch: s.CredentialEpoch, labels: s.Labels, createdAt: s.CreatedAt, updatedAt: s.UpdatedAt}
 }
 
 func (d *Directory) snapshotLocked() stateSnapshot {
@@ -159,6 +162,14 @@ func (d *Directory) restoreLocked(s stateSnapshot) error {
 	if err := validateSnapshot(s, d.configured); err != nil {
 		return err
 	}
+	d.restoreSnapshotLocked(s, false)
+	return nil
+}
+
+// restoreSnapshotLocked applies a snapshot without validation. Use it only for
+// snapshots this process encoded itself. rollback keeps live memory watches
+// whose registration is unchanged; any other restore rebuilds them.
+func (d *Directory) restoreSnapshotLocked(s stateSnapshot, rollback bool) {
 	d.next, d.primary, d.auditSeq = s.Next, s.Primary, s.AuditSeq
 	d.groups = make(map[string]*record, len(s.Groups))
 	d.users = make(map[string]*record, len(s.Users))
@@ -184,8 +195,12 @@ func (d *Directory) restoreLocked(s stateSnapshot) error {
 	}
 	d.activities = nil
 	for _, a := range s.Activities {
-		d.activities = append(d.activities, auditRecord{a.Data, a.Name, a.Domain, a.ResourceID, a.UserID, a.At})
+		identity, _ := a.Data["id"].(map[string]any)
+		sequence, _ := strconv.ParseUint(str(identity, "uniqueQualifier"), 10, 64)
+		d.activities = append(d.activities, auditRecord{a.Data, a.Name, a.Domain, a.ResourceID, a.UserID, a.At, sequence})
 	}
+	// Activity listing and page tokens rely on sequence order.
+	slices.SortFunc(d.activities, func(a, b auditRecord) int { return cmp.Compare(a.sequence, b.sequence) })
 	d.transfers, d.driveFiles, d.calendarEvents, d.spreadsheets = s.Transfers, s.DriveFiles, s.CalendarEvents, s.Spreadsheets
 	if d.transfers == nil {
 		d.transfers = make(map[string]object)
@@ -199,21 +214,38 @@ func (d *Directory) restoreLocked(s stateSnapshot) error {
 	if d.spreadsheets == nil {
 		d.spreadsheets = make(map[string]*spreadsheetRecord)
 	}
-	for _, watch := range d.watches {
+	// A memory-mode rollback keeps unchanged live watches so their workers and
+	// already-queued notices survive. A registration's channel, filters, and
+	// expiry never change after registration, and runWatch reads them without
+	// the state lock, so only the sequence is restored. stopWatchLocked deletes
+	// by channel ID, so stop the others before rebuilding the map.
+	kept := map[string]*watchRegistration{}
+	for id, watch := range d.watches {
+		if stored, ok := s.Watches[id]; ok && rollback && d.db == nil && watch.active.Load() && watch.generation == stored.Generation {
+			kept[id] = watch
+			continue
+		}
 		d.stopWatchLocked(watch)
 	}
 	d.watches = make(map[string]*watchRegistration, len(s.Watches))
 	for id, w := range s.Watches {
+		if watch := kept[id]; watch != nil {
+			watch.sequence = w.Sequence
+			d.watches[id] = watch
+			continue
+		}
 		watch := &watchRegistration{channel: w.Channel, kind: w.Kind, application: w.Application, userKey: w.UserKey, eventName: w.EventName, event: w.Event, domain: w.Domain, customerID: w.CustomerID, resourceID: w.ResourceID, userID: w.UserID, groupIDFilter: w.GroupIDFilter, filterResourceID: w.FilterResourceID, filterParameter: w.FilterParameter, sequence: w.Sequence, expires: w.Expires, generation: w.Generation}
 		if watch.generation == "" {
 			watch.generation = "legacy:" + id
 		}
 		watch.active.Store(true)
 		d.watches[id] = watch
+		if d.db == nil && !d.watchesClosed {
+			d.startMemoryWatchLocked(watch)
+		}
 	}
 	d.pending = nil
 	d.resetOutbox = false
-	return nil
 }
 
 func validateSnapshot(s stateSnapshot, organization string) error {
@@ -336,6 +368,16 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 			ids[id] = true
 			markID(id)
 		}
+		for path, unit := range units {
+			if parent := str(unit.Data, "parentOrgUnitId"); parent != "" && !ids[parent] {
+				return fmt.Errorf("organizational unit %q has a missing parent; omit parentOrgUnitId for top-level units", path)
+			}
+		}
+	}
+	for id, user := range s.Users {
+		if path := str(user.Data, "orgUnitPath"); !user.Deleted && path != "" && path != "/" && s.OrgUnits[user.Customer][path] == nil {
+			return fmt.Errorf("user %q organizational unit is missing", id)
+		}
 	}
 	for id, watch := range s.Watches {
 		if watch.Sequence > maxWatchSequence {
@@ -345,7 +387,8 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 			return errors.New("legacy watch uses unimplemented target-resource filtering; stop and recreate that channel before upgrading")
 		}
 		target, err := url.Parse(str(watch.Channel, "address"))
-		if str(watch.Channel, "id") != id || id == "" || len(id) > 64 || err != nil || !callback.Allowed(target) {
+		token, _ := watch.Channel["token"].(string)
+		if str(watch.Channel, "id") != id || id == "" || len(id) > 64 || !channelHeaderValue(id) || len(token) > 256 || !channelHeaderValue(token) || err != nil || !callback.Allowed(target) {
 			return fmt.Errorf("invalid channel relationship %q", id)
 		}
 		if watch.Kind != "reports" && watch.Kind != "users" && watch.Kind != "aliases" {
@@ -371,14 +414,41 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 	for _, items := range []map[string]object{s.DriveFiles, s.CalendarEvents} {
 		for id, item := range items {
 			markID(id)
-			if s.Users[str(item, "ownerUserId")] == nil {
+			if item == nil || str(item, "id") != id || s.Users[str(item, "ownerUserId")] == nil {
 				return errors.New("missing fixture owner")
 			}
+		}
+	}
+	// Transfers silently skip fixtures whose eligibility fields are not
+	// booleans, so reject them here rather than report a COMPLETED no-op.
+	// Optional flags may be absent: earlier versions imported fixtures without
+	// them and the transfer treats absence as false.
+	boolFields := func(item object, required, optional []string) (string, bool) {
+		for _, key := range required {
+			if _, ok := item[key].(bool); !ok {
+				return key, false
+			}
+		}
+		for _, key := range optional {
+			if value, present := item[key]; present {
+				if _, ok := value.(bool); !ok {
+					return key, false
+				}
+			}
+		}
+		return "", true
+	}
+	for id, file := range s.DriveFiles {
+		if key, ok := boolFields(file, []string{"shared"}, []string{"failTransfer"}); !ok {
+			return fmt.Errorf("drive file %q has an invalid %s", id, key)
 		}
 	}
 	for id, event := range s.CalendarEvents {
 		if _, err := time.Parse(time.RFC3339, str(event, "startTime")); err != nil {
 			return fmt.Errorf("calendar event %q has an invalid startTime", id)
+		}
+		if key, ok := boolFields(event, []string{"private", "primaryCalendar", "hasGuestOrResource"}, []string{"hasResource", "resourceReleased", "failTransfer"}); !ok {
+			return fmt.Errorf("calendar event %q has an invalid %s", id, key)
 		}
 	}
 	for id, transfer := range s.Transfers {
@@ -451,7 +521,8 @@ func (d *Directory) loadState(raw []byte) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.restoreLocked(s)
+	d.restoreSnapshotLocked(s, true)
+	return nil
 }
 
 // OpenForDomain opens one organization's durable state. The database directory
@@ -778,8 +849,12 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 	if !d.allowWorkspaceRequest(w, r, guard) {
 		return
 	}
-	if !persist || d.db == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
+	if !persist || r.Method == http.MethodGet || r.Method == http.MethodHead {
 		next.ServeHTTP(w, r)
+		return
+	}
+	if d.db == nil && d.skipMemoryRollback {
+		d.serveWithoutSnapshot(w, r, next)
 		return
 	}
 	before, err := d.encodeState()
@@ -787,6 +862,14 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 		writeError(w, err)
 		return
 	}
+	d.mu.Lock()
+	d.inRequest = true
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.inRequest = false
+		d.mu.Unlock()
+	}()
 	restore := func() error {
 		err := d.loadState(before)
 		if err != nil {
@@ -813,19 +896,26 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 		}
 		return
 	}
-	after, err := d.encodeState()
-	if err == nil {
-		err = d.commitState(r.Context(), after)
-	}
-	if err != nil {
-		_ = restore()
-		resolved = true
-		*w = responseBuffer{}
-		writeError(w, fmt.Errorf("state commit failed: %w", err))
-		return
+	if d.db != nil {
+		after, err := d.encodeState()
+		if err == nil {
+			err = d.commitState(r.Context(), after)
+		}
+		if err != nil {
+			_ = restore()
+			resolved = true
+			*w = responseBuffer{}
+			writeError(w, fmt.Errorf("state commit failed: %w", err))
+			return
+		}
 	}
 	resolved = true
 	d.mu.Lock()
+	if d.db == nil {
+		for _, notice := range d.pending {
+			d.deliverMemoryLocked(notice)
+		}
+	}
 	d.pending = nil
 	d.resetOutbox = false
 	d.mu.Unlock()
@@ -842,7 +932,12 @@ func (d *Directory) allowWorkspaceRequest(w http.ResponseWriter, r *http.Request
 func (d *Directory) commitState(ctx context.Context, raw []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	tx, err := d.db.BeginTx(ctx, nil)
+	conn, err := d.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -874,6 +969,10 @@ func (d *Directory) commitState(ctx context.Context, raw []byte) error {
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		// SQLite keeps the transaction open when COMMIT fails, for example on
+		// a deferred foreign key violation, but database/sql treats the Tx as
+		// done. Without this the pooled connection keeps the write lock.
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		return err
 	}
 	d.durableRows = &rows
@@ -919,30 +1018,10 @@ func (d *Directory) ServeStateFixturesHTTP(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
-		d.mu.Lock()
-		if d.watchesClosed {
-			d.mu.Unlock()
-			writeError(w, &apiError{status: http.StatusServiceUnavailable, text: "watch service is closed"})
+		if err := d.importState(r, s); err != nil {
+			writeError(w, err)
 			return
 		}
-		empty := len(d.groups) == 0 && len(d.users) == 0 && len(d.orgUnits) == 0 && len(d.transfers) == 0 && len(d.spreadsheets) == 0 && len(d.activities) == 0 && len(d.watches) == 0 && len(d.driveFiles) == 0 && len(d.calendarEvents) == 0
-		if !empty && r.URL.Query().Get("reset") != "true" {
-			d.mu.Unlock()
-			writeError(w, conflict("state is not empty; use reset=true"))
-			return
-		}
-		if err := d.restoreLocked(s); err != nil {
-			d.mu.Unlock()
-			writeError(w, bad(err.Error()))
-			return
-		}
-		if d.db == nil {
-			for _, watch := range d.watches {
-				d.startMemoryWatchLocked(watch)
-			}
-		}
-		d.resetOutbox = true
-		d.mu.Unlock()
 		writeJSON(w, 200, object{"imported": true})
 	default:
 		writeError(w, missing("fixture route not found"))
@@ -1037,4 +1116,44 @@ func (d *Directory) deliverOnePending() {
 	if err != nil {
 		slog.Error("outbox acknowledgement failed", "error", err)
 	}
+}
+
+func (d *Directory) importState(r *http.Request, s stateSnapshot) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.watchesClosed {
+		return &apiError{status: http.StatusServiceUnavailable, text: "watch service is closed"}
+	}
+	empty := len(d.groups) == 0 && len(d.users) == 0 && len(d.orgUnits) == 0 && len(d.transfers) == 0 && len(d.spreadsheets) == 0 && len(d.activities) == 0 && len(d.watches) == 0 && len(d.driveFiles) == 0 && len(d.calendarEvents) == 0
+	if !empty && r.URL.Query().Get("reset") != "true" {
+		return conflict("state is not empty; use reset=true")
+	}
+	if err := d.restoreLocked(s); err != nil {
+		return bad(err.Error())
+	}
+	d.resetOutbox = true
+	d.importGeneration++
+	return nil
+}
+
+// serveWithoutSnapshot holds memory-mode notices until the request succeeds
+// but cannot undo state changes made before a failure.
+func (d *Directory) serveWithoutSnapshot(w *responseBuffer, r *http.Request, next http.Handler) {
+	d.mu.Lock()
+	d.inRequest = true
+	d.mu.Unlock()
+	succeeded := false
+	defer func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if succeeded {
+			for _, notice := range d.pending {
+				d.deliverMemoryLocked(notice)
+			}
+		}
+		d.pending = nil
+		d.inRequest = false
+	}()
+	next.ServeHTTP(w, r)
+	succeeded = w.status < 400
 }

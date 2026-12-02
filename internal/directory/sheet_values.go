@@ -34,6 +34,9 @@ var simpleSheetTitle = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var r1c1Range = regexp.MustCompile(`^([^!]+!)?R[0-9]+C[0-9]+(:R[0-9]+C[0-9]+)?$`)
 
 func validateSheetsQuery(r *http.Request) error {
+	if err := responseFormat(r, "media", "proto"); err != nil {
+		return err
+	}
 	for _, field := range []string{"includeGridData", "includeValuesInResponse", "excludeTablesInBandedRanges"} {
 		if value := r.URL.Query().Get(field); value != "" && value != "true" && value != "false" {
 			return bad("invalid boolean query parameter: " + field)
@@ -290,6 +293,18 @@ func (d *Directory) sheetValuesRoute(r *http.Request, id, path string) (any, int
 				}
 			}
 		}
+		if raw := str(body, "range"); raw != "" {
+			bodyRange, err := sheet.parseRange(raw)
+			if err != nil {
+				return nil, 0, err
+			}
+			// Google's response to a body range that differs from the URL
+			// range is unverified, so refuse it rather than pick a winner.
+			// Compare parsed ranges: A1 and A1:A1 share a name but A1 expands.
+			if bodyRange != selected {
+				return nil, 0, unsupported("a body range different from the request URL range is not implemented")
+			}
+		}
 		major, err := dimension(str(body, "majorDimension"))
 		if err != nil {
 			return nil, 0, err
@@ -460,11 +475,43 @@ func (a a1Range) valueRange(major, render string) object {
 	return result
 }
 
-func (s *spreadsheetRecord) responseWithGrid() object {
+// maxGridReadbackPositions bounds includeGridData output. Every row and every
+// cell position up to the last stored value is serialized even when empty, so
+// one distant or wide value would otherwise produce a response proportional to
+// its position while the state lock is held.
+const maxGridReadbackPositions = 1_000_000
+
+// populatedRows returns the rows up to and including the last row holding a
+// value. values.clear leaves nil cells behind, so trailing rows can be empty.
+func populatedRows(grid [][]any) [][]any {
+	for last := len(grid) - 1; last >= 0; last-- {
+		for _, cell := range grid[last] {
+			if cell != nil {
+				return grid[:last+1]
+			}
+		}
+	}
+	return nil
+}
+
+func (s *spreadsheetRecord) responseWithGrid() (object, error) {
+	total := 0
+	for _, tab := range s.tabs {
+		if tab.objectSheet {
+			continue
+		}
+		for _, cells := range populatedRows(tab.grid) {
+			total += 1 + len(cells)
+		}
+	}
+	if total > maxGridReadbackPositions {
+		return nil, unsupported(fmt.Sprintf("includeGridData for more than %d row and cell positions is not implemented; read values with spreadsheets.values.get", maxGridReadbackPositions))
+	}
 	response := s.response()
 	tabs := response["sheets"].([]object)
 	for i, tab := range s.tabs {
-		if tab.objectSheet || len(tab.grid) == 0 {
+		grid := populatedRows(tab.grid)
+		if tab.objectSheet || len(grid) == 0 {
 			continue
 		}
 		// A full-sheet read has one GridData block. Keep each row's
@@ -472,8 +519,8 @@ func (s *spreadsheetRecord) responseWithGrid() object {
 		emptyRow := struct {
 			Values [0]struct{} `json:"values"`
 		}{}
-		rowData := make([]any, len(tab.grid))
-		for row, cells := range tab.grid {
+		rowData := make([]any, len(grid))
+		for row, cells := range grid {
 			if len(cells) == 0 {
 				rowData[row] = emptyRow
 				continue
@@ -501,5 +548,5 @@ func (s *spreadsheetRecord) responseWithGrid() object {
 		}
 		tabs[i]["data"] = []object{{"rowData": rowData}}
 	}
-	return response
+	return response, nil
 }

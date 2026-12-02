@@ -397,3 +397,46 @@ func TestSettingsDiscoveryOnlyExternalAddField(t *testing.T) {
 		t.Fatalf("live GET omits discovery-only field: %#v", readback)
 	}
 }
+
+func TestSettingsRejectsNonJSONResponseFormats(t *testing.T) {
+	srv := httptest.NewServer(server.Handler())
+	defer srv.Close()
+	dir, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := dir.Groups.Insert(&directory.Group{Email: "format@example.test", Name: "Format"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := srv.URL + "/groups/v1/groups/" + group.Email
+	for _, test := range []struct {
+		method, query string
+		code          int
+	}{
+		{http.MethodGet, "?alt=atom", http.StatusNotImplemented},
+		{http.MethodGet, "?alt=xml", http.StatusBadRequest},
+		{http.MethodPatch, "?alt=atom", http.StatusNotImplemented},
+	} {
+		req, err := http.NewRequest(test.method, target+test.query, strings.NewReader(`{"whoCanJoin":"INVITED_CAN_JOIN"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != test.code {
+			t.Errorf("%s %s returned %d, want %d", test.method, test.query, res.StatusCode, test.code)
+		}
+	}
+	settings, err := groupssettings.NewService(t.Context(), option.WithEndpoint(srv.URL+"/groups/v1/groups/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := settings.Groups.Get(group.Email).Do()
+	if err != nil || got.WhoCanJoin == "INVITED_CAN_JOIN" {
+		t.Fatalf("rejected response format changed state: %#v (%v)", got, err)
+	}
+}

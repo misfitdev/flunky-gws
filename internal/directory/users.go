@@ -35,6 +35,11 @@ func (d *Directory) usersRoute(r *http.Request, path []string) (any, int, error)
 		if len(path) == 2 && path[1] == "undelete" && r.Method == http.MethodPost {
 			return d.undeleteUser(r, path[0])
 		}
+		// Classify unmodeled subresources (tokens, asps, verification codes)
+		// before resolving the user so the status does not depend on state.
+		if len(path) >= 2 && !slices.Contains([]string{"aliases", "photos", "makeAdmin", "signOut"}, path[1]) {
+			return nil, 0, missing("route not found")
+		}
 		user, err := d.lookup("user", path[0])
 		if err != nil {
 			return nil, 0, err
@@ -249,6 +254,12 @@ func (d *Directory) createUserLocked(r *http.Request) (object, error) {
 	if _, ok := data["suspended"]; !ok {
 		data["suspended"] = false
 	}
+	if data["archived"] == true {
+		data["archivalTime"] = data["creationTime"]
+	}
+	if data["suspended"] == true {
+		data["suspensionTime"] = data["creationTime"]
+	}
 	if str(data, "orgUnitPath") == "" {
 		data["orgUnitPath"] = "/"
 	}
@@ -368,6 +379,9 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 	} else if user.data["suspended"] != true {
 		delete(user.data, "suspensionTime")
 	}
+	if newAddress != oldAddress || user.data["archived"] == true && !wasArchived || user.data["suspended"] == true && !wasSuspended {
+		user.credentialEpoch++
+	}
 	user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
 	if newAddress != oldAddress {
 		d.refreshMemberEmail(str(user.data, "id"), newAddress)
@@ -402,11 +416,18 @@ func (d *Directory) changeUser(r *http.Request, user *record) (any, int, error) 
 
 func (d *Directory) deleteUser(user *record) (any, int, error) {
 	user.deleted = true
+	user.credentialEpoch++
 	user.data["deletionTime"] = now()
 	user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
 	for _, group := range d.groups {
-		if _, ok := group.members[str(user.data, "id")]; ok {
-			delete(group.members, str(user.data, "id"))
+		// A group can hold several email-only rows for the same person, for
+		// example one for the primary address and one for a later alias.
+		removed := false
+		for member := userMembership(group, user); member != nil; member = userMembership(group, user) {
+			delete(group.members, str(member.data, "id"))
+			removed = true
+		}
+		if removed {
 			d.refreshCount(group)
 		}
 	}
@@ -651,4 +672,13 @@ func (d *Directory) photoRoute(r *http.Request, user *record) (any, int, error) 
 		return nil, 204, nil
 	}
 	return nil, 0, missing("route not found")
+}
+
+// userMembership falls back to email and alias matches only within the user's
+// customer; other customers' groups reference the user by ID.
+func userMembership(group, user *record) *record {
+	if group.customer == user.customer {
+		return memberForOwner(group, user, "user")
+	}
+	return group.members[str(user.data, "id")]
 }

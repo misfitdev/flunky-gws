@@ -44,6 +44,10 @@ func (d *Directory) ServeDataTransferHTTP(w http.ResponseWriter, r *http.Request
 }
 
 func (d *Directory) serveDataTransferLocked(w http.ResponseWriter, r *http.Request) {
+	if err := responseFormat(r, "media", "proto"); err != nil {
+		writeError(w, err)
+		return
+	}
 	path := strings.TrimPrefix(r.URL.Path, "/admin/datatransfer/v1/")
 	parts := strings.Split(path, "/")
 	var result any

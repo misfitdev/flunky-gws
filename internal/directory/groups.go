@@ -66,6 +66,11 @@ func (d *Directory) insertGroup(r *http.Request) (any, int, error) {
 	if d.configured != "" && domain != d.configured {
 		return nil, 0, bad("group is outside configured organization")
 	}
+	// Discovery requires only email; Google's handling of an omitted name is
+	// unverified. An explicit empty name is rejected like the recorded live PATCH.
+	if _, ok := body["name"]; !ok {
+		return nil, 0, unsupported("creating a group without a name is not implemented")
+	}
 	if str(body, "name") == "" {
 		return nil, 0, bad("Invalid Input: groupName")
 	}
@@ -239,7 +244,7 @@ func (d *Directory) listGroups(r *http.Request) (any, int, error) {
 			continue
 		}
 		if user != nil {
-			if _, ok := group.members[str(user.data, "id")]; !ok {
+			if userMembership(group, user) == nil {
 				continue
 			}
 		}

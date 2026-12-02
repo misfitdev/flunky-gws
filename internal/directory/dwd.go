@@ -18,7 +18,9 @@ func (d *Directory) DWDSubject(key string) (dwd.Subject, bool) {
 	}
 	return dwd.Subject{
 		ID: str(record.data, "id"), Email: str(record.data, "primaryEmail"),
-		Admin: record.data["isAdmin"] == true,
+		Admin:      record.data["isAdmin"] == true,
+		Epoch:      record.credentialEpoch,
+		Generation: d.importGeneration,
 	}, true
 }
 

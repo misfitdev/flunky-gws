@@ -2,6 +2,7 @@ package directory
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,6 +25,7 @@ type auditRecord struct {
 	data                             object
 	name, domain, resourceID, userID string
 	at                               time.Time
+	sequence                         uint64
 }
 
 type notice struct {
@@ -82,7 +85,7 @@ func (d *Directory) recordActivityLocked(name, category, domain, resourceID, use
 				"parameters": parameters,
 			}},
 		}
-		d.activities = append(d.activities, auditRecord{data: activity, name: name, domain: domain, resourceID: resourceID, userID: userID, at: at})
+		d.activities = append(d.activities, auditRecord{data: activity, name: name, domain: domain, resourceID: resourceID, userID: userID, at: at, sequence: d.auditSeq})
 	}
 	for _, watch := range d.watches {
 		if !watch.active.Load() || !watch.expires.After(at) {
@@ -140,12 +143,21 @@ func (d *Directory) queuePayloadLocked(watch *watchRegistration, state string, b
 	if watch.channel["payload"] != true {
 		body = nil
 	}
-	if d.db != nil {
-		d.pending = append(d.pending, pendingNotice{ChannelID: str(watch.channel, "id"), State: state, Number: watch.sequence, Generation: watch.generation, Body: body})
+	pending := pendingNotice{ChannelID: str(watch.channel, "id"), State: state, Number: watch.sequence, Generation: watch.generation, Body: body}
+	if d.db != nil || d.inRequest {
+		d.pending = append(d.pending, pending)
+		return
+	}
+	d.deliverMemoryLocked(pending)
+}
+
+func (d *Directory) deliverMemoryLocked(n pendingNotice) {
+	watch := d.watches[n.ChannelID]
+	if watch == nil || watch.generation != n.Generation || !watch.active.Load() {
 		return
 	}
 	select {
-	case watch.queue <- notice{state: state, number: watch.sequence, body: body}:
+	case watch.queue <- notice{state: n.State, number: n.Number, body: n.Body}:
 	default:
 		// The bounded in-memory queue cannot backpressure an API mutation.
 		// Queue saturation is a documented emulator limit.
@@ -396,6 +408,10 @@ func (d *Directory) ServeReportsHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Directory) serveReportsLocked(w http.ResponseWriter, r *http.Request) {
+	if err := responseFormat(r, "media", "proto"); err != nil {
+		writeError(w, err)
+		return
+	}
 	path := strings.Trim(r.URL.Path, "/")
 	if path == "admin/reports_v1/channels/stop" && r.Method == http.MethodPost {
 		_, status, err := d.stopChannel(r, "reports")
@@ -487,23 +503,39 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		}
 		limit = parsed
 	}
-	startIndex := 0
+	// The token is the uniqueQualifier of the last returned activity. The
+	// prefix rejects offset tokens issued by earlier emulator versions.
+	var cursor uint64
 	if token := q.Get("pageToken"); token != "" {
 		decoded, err := base64.RawURLEncoding.DecodeString(token)
 		if err != nil {
 			return nil, 0, bad("invalid pageToken")
 		}
-		startIndex, err = strconv.Atoi(string(decoded))
-		if err != nil || startIndex < 0 {
+		raw, ok := strings.CutPrefix(string(decoded), "after:")
+		if !ok {
+			return nil, 0, bad("invalid pageToken")
+		}
+		cursor, err = strconv.ParseUint(raw, 10, 64)
+		if err != nil || cursor == 0 {
+			return nil, 0, bad("invalid pageToken")
+		}
+		// Activities are never pruned, so a cursor missing from the ordered
+		// log came from different state, such as before a reset or import.
+		if _, found := slices.BinarySearchFunc(d.activities, cursor, func(a auditRecord, target uint64) int {
+			return cmp.Compare(a.sequence, target)
+		}); !found {
 			return nil, 0, bad("invalid pageToken")
 		}
 	}
 	items := make([]object, 0, min(limit, len(d.activities)))
-	skipped := 0
 	hasMore := false
+	var last uint64
 	customerID, event := q.Get("customerId"), q.Get("eventName")
 	for i := len(d.activities) - 1; i >= 0; i-- {
 		activity := d.activities[i]
+		if cursor != 0 && activity.sequence >= cursor {
+			continue
+		}
 		if customerID != "" && customerID != "my_customer" && customerID != customer(activity.domain) {
 			continue
 		}
@@ -516,33 +548,28 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		if !start.IsZero() && activity.at.Before(start) || !end.IsZero() && activity.at.After(end) {
 			continue
 		}
-		if skipped < startIndex {
-			skipped++
-			continue
-		}
 		if len(items) == limit {
 			hasMore = true
 			break
 		}
 		items = append(items, clone(activity.data))
-	}
-	if skipped < startIndex {
-		return nil, 0, bad("invalid pageToken")
+		last = activity.sequence
 	}
 	result := object{"kind": "reports#activities", "items": items}
 	if hasMore {
-		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(startIndex + len(items))))
+		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte("after:" + strconv.FormatUint(last, 10)))
 	}
 	return result, 200, nil
 }
 
 func unsupportedReportsFilter(q url.Values, watch bool) error {
-	keys := []string{"groupIdFilter", "orgUnitID", "actorIpAddress", "applicationInfoFilter", "networkInfoFilter", "resourceDetailsFilter", "statusFilter"}
+	keys := []string{"groupIdFilter", "orgUnitID", "actorIpAddress", "applicationInfoFilter", "networkInfoFilter", "resourceDetailsFilter", "statusFilter", "agentInfoFilter", "deviceFilter"}
 	if watch {
 		keys = append(keys, "startTime", "endTime", "maxResults", "pageToken")
 	}
 	for _, key := range keys {
-		if q.Get(key) != "" {
+		// Any nonempty occurrence counts: q.Get reads only the first value.
+		if slices.ContainsFunc(q[key], func(v string) bool { return v != "" }) {
 			return &apiError{status: 501, reason: "notImplemented", text: key + " filtering is not modeled"}
 		}
 	}

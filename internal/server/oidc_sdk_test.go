@@ -61,6 +61,8 @@ func (test *oidcTestServer) open(t *testing.T, path string) {
 		Issuer: test.URL,
 		Clients: []emulator.ClientRegistration{{
 			ID: oidcClientID, Secret: oidcClientSecret, RedirectURIs: []string{oidcCallback},
+		}, {
+			ID: oidcClientID + "-other", Secret: oidcClientSecret + "-other", RedirectURIs: []string{oidcCallback},
 		}},
 	})
 	if err != nil {
@@ -205,8 +207,8 @@ func TestOIDCStandardClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := info.Claims(&profile); err != nil || profile.Name != "Local User" {
-		t.Fatalf("existing UserInfo token profile: %+v (%v)", profile, err)
+	if err := info.Claims(&profile); err != nil || profile.Name != "Renamed User" {
+		t.Fatalf("UserInfo after rename: %+v (%v)", profile, err)
 	}
 	if status, _, body := oidcRequest(t, http.MethodGet, test.URL+"/v1/userinfo", nil, "", raw); status != http.StatusUnauthorized {
 		t.Fatalf("userinfo accepted ID token: HTTP %d %s", status, body)
@@ -267,12 +269,31 @@ func TestOIDCRejectsInvalidRequestsAndConsumesCodeOnce(t *testing.T) {
 			t.Fatalf("exchange error %v, want %s", err, expected)
 		}
 	}
+	// Client authentication fails before the code is examined, so it survives.
 	_, err := wrongSecret.Exchange(t.Context(), code, oauth2.VerifierOption(verifier))
 	checkExchangeError(err, "invalid_client")
-	_, err = wrongCallback.Exchange(t.Context(), code, oauth2.VerifierOption(verifier))
+	// Another registered client cannot redeem the code and must not spend it.
+	otherClient := config
+	otherClient.ClientID, otherClient.ClientSecret = oidcClientID+"-other", oidcClientSecret+"-other"
+	_, err = otherClient.Exchange(t.Context(), code, oauth2.VerifierOption(verifier))
 	checkExchangeError(err, "invalid_grant")
-	_, err = config.Exchange(t.Context(), code, oauth2.VerifierOption(oauth2.GenerateVerifier()))
-	checkExchangeError(err, "invalid_grant")
+	// A redemption with the wrong callback or verifier spends the code.
+	for name, attempt := range map[string]func(string) error{
+		"callback": func(code string) error {
+			_, err := wrongCallback.Exchange(t.Context(), code, oauth2.VerifierOption(verifier))
+			return err
+		},
+		"verifier": func(code string) error {
+			_, err := config.Exchange(t.Context(), code, oauth2.VerifierOption(oauth2.GenerateVerifier()))
+			return err
+		},
+	} {
+		spent := oidcRedirect(t, http.MethodGet, config.AuthCodeURL("s", hint, pkce), nil).Get("code")
+		checkExchangeError(attempt(spent), "invalid_grant")
+		if _, err := config.Exchange(t.Context(), spent, oauth2.VerifierOption(verifier)); err == nil {
+			t.Fatalf("code survived a failed %s redemption", name)
+		}
+	}
 
 	var wg sync.WaitGroup
 	var successes atomic.Int32

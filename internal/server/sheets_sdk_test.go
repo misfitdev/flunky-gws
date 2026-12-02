@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -426,5 +427,199 @@ func TestOfficialSheetsChartValidationAndAtomicBatch(t *testing.T) {
 	read, err = api.Spreadsheets.Get(id).Do()
 	if err != nil || len(read.Sheets) != 2 {
 		t.Fatalf("invalid chart changed state: %#v %v", read, err)
+	}
+}
+
+func TestSheetsRejectsNonJSONResponseFormats(t *testing.T) {
+	srv := httptest.NewServer(server.Handler())
+	defer srv.Close()
+	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spreadsheet := srv.URL + "/v4/spreadsheets/" + created.SpreadsheetId
+	for _, test := range []struct {
+		method, target string
+		code           int
+	}{
+		{http.MethodGet, spreadsheet + "?alt=proto", http.StatusNotImplemented},
+		{http.MethodGet, spreadsheet + "?alt=xml", http.StatusBadRequest},
+		{http.MethodPut, spreadsheet + "/values/Sheet1!A1?valueInputOption=RAW&alt=media", http.StatusNotImplemented},
+	} {
+		req, err := http.NewRequest(test.method, test.target, strings.NewReader(`{"values":[["written"]]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != test.code {
+			t.Errorf("%s %s returned %d, want %d", test.method, test.target, res.StatusCode, test.code)
+		}
+	}
+	read, err := api.Spreadsheets.Values.Get(created.SpreadsheetId, "Sheet1!A1").Do()
+	if err != nil || len(read.Values) != 0 {
+		t.Fatalf("rejected response format changed state: %#v (%v)", read, err)
+	}
+}
+
+func TestOfficialSheetsValuesUpdateBodyRangeMustMatchURL(t *testing.T) {
+	srv := httptest.NewServer(server.Handler())
+	defer srv.Close()
+	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.SpreadsheetId
+	_, err = api.Spreadsheets.Values.Update(id, "Sheet1!A1", &sheets.ValueRange{Range: "Sheet1!B5", Values: [][]any{{"x"}}}).ValueInputOption("RAW").Do()
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
+		t.Fatalf("mismatched body range error = %v", err)
+	}
+	read, err := api.Spreadsheets.Values.Get(id, "Sheet1!A1:B5").Do()
+	if err != nil || len(read.Values) != 0 {
+		t.Fatalf("mismatched body range wrote cells: %#v (%v)", read, err)
+	}
+	if _, err := api.Spreadsheets.Values.Update(id, "Sheet1!A1", &sheets.ValueRange{Range: "Sheet1!A1", Values: [][]any{{"y"}}}).ValueInputOption("RAW").Do(); err != nil {
+		t.Fatalf("matching body range: %v", err)
+	}
+	// A1 expands from its anchor while A1:A1 bounds the write to one cell.
+	_, err = api.Spreadsheets.Values.Update(id, "Sheet1!A1", &sheets.ValueRange{Range: "Sheet1!A1:A1", Values: [][]any{{"y", "spill"}}}).ValueInputOption("RAW").Do()
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
+		t.Fatalf("anchor URL with bounded body range = %v", err)
+	}
+	_, err = api.Spreadsheets.Values.Update(id, "Sheet1!A1", &sheets.ValueRange{Range: "Sheet1!R1C1", Values: [][]any{{"z"}}}).ValueInputOption("RAW").Do()
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented || !strings.Contains(apiErr.Message, "R1C1") {
+		t.Fatalf("R1C1 body range = %v", err)
+	}
+	_, err = api.Spreadsheets.Values.Update(id, "Sheet1!A1", &sheets.ValueRange{Range: "not a range!!", Values: [][]any{{"z"}}}).ValueInputOption("RAW").Do()
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		t.Fatalf("invalid body range error = %v", err)
+	}
+	read, err = api.Spreadsheets.Values.Get(id, "Sheet1!A1").Do()
+	if err != nil || len(read.Values) != 1 || read.Values[0][0] != "y" {
+		t.Fatalf("readback: %#v (%v)", read, err)
+	}
+}
+
+func TestOfficialSheetsGridReadbackLimit(t *testing.T) {
+	// Without memory rollback, only commit ordering keeps a refused batch
+	// from being applied.
+	handler, closeStore, err := server.OpenWithAuth(t.Context(), "example.test", "", server.OIDCConfig{}, nil, server.WithoutMemoryRollback())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStore()
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{Sheets: []*sheets.Sheet{{Properties: &sheets.SheetProperties{
+		Title: "Tall", GridProperties: &sheets.GridProperties{RowCount: 2_000_000, ColumnCount: 1},
+	}}}}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.SpreadsheetId
+	write := func(cell string) {
+		t.Helper()
+		if _, err := api.Spreadsheets.Values.Update(id, "Tall!"+cell, &sheets.ValueRange{Values: [][]any{{"x"}}}).ValueInputOption("RAW").Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The budget counts one position per row plus one per stored cell.
+	write("A999999")
+	if got, err := api.Spreadsheets.Get(id).IncludeGridData(true).Do(); err != nil || len(got.Sheets[0].Data[0].RowData) != 999_999 {
+		t.Fatalf("grid readback at the limit: %v", err)
+	}
+	write("A1000001")
+	_, err = api.Spreadsheets.Get(id).IncludeGridData(true).Do()
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
+		t.Fatalf("grid readback over the limit: %v", err)
+	}
+	if got, err := api.Spreadsheets.Values.Get(id, "Tall!A1000001").Do(); err != nil || got.Values[0][0] != "x" {
+		t.Fatalf("values readback still works: %#v (%v)", got, err)
+	}
+	// A mask that excludes grid data does not need it built.
+	if got, err := api.Spreadsheets.Get(id).IncludeGridData(true).Fields("spreadsheetId").Do(); err != nil || got.SpreadsheetId != id {
+		t.Fatalf("grid-free field mask over the limit: %#v (%v)", got, err)
+	}
+	// Clearing the distant value brings readback back under the limit.
+	if _, err := api.Spreadsheets.Values.Clear(id, "Tall!A1000001", &sheets.ClearValuesRequest{}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := api.Spreadsheets.Get(id).IncludeGridData(true).Do(); err != nil || len(got.Sheets[0].Data[0].RowData) != 999_999 {
+		t.Fatalf("grid readback after clearing the distant value: %v", err)
+	}
+	write("A1000001")
+
+	// A refused response must not leave the batch applied.
+	tallID := created.Sheets[0].Properties.SheetId
+	write("A1")
+	addChart := &sheets.Request{AddChart: &sheets.AddChartRequest{Chart: &sheets.EmbeddedChart{
+		Spec: &sheets.ChartSpec{OrgChart: &sheets.OrgChartSpec{Labels: &sheets.ChartData{SourceRange: &sheets.ChartSourceRange{
+			Sources: []*sheets.GridRange{{SheetId: tallID, StartRowIndex: 0, EndRowIndex: 1, StartColumnIndex: 0, EndColumnIndex: 1}},
+		}}}},
+		Position: &sheets.EmbeddedObjectPosition{NewSheet: true},
+	}}}
+	if _, err := api.Spreadsheets.BatchUpdate(id, &sheets.BatchUpdateSpreadsheetRequest{Requests: []*sheets.Request{addChart}}).Do(); err != nil {
+		t.Fatalf("control batch without grid response: %v", err)
+	}
+	_, err = api.Spreadsheets.BatchUpdate(id, &sheets.BatchUpdateSpreadsheetRequest{
+		Requests: []*sheets.Request{addChart}, IncludeSpreadsheetInResponse: true, ResponseIncludeGridData: true,
+	}).Do()
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
+		t.Fatalf("batch with oversized grid response: %v", err)
+	}
+	got, err := api.Spreadsheets.Get(id).Do()
+	if err != nil || len(got.Sheets) != 2 {
+		t.Fatalf("refused batch changed the spreadsheet: %v sheets (%v)", got, err)
+	}
+	// A response mask that excludes grid data lets the same batch succeed.
+	masked, err := api.Spreadsheets.BatchUpdate(id, &sheets.BatchUpdateSpreadsheetRequest{
+		Requests: []*sheets.Request{addChart}, IncludeSpreadsheetInResponse: true, ResponseIncludeGridData: true,
+	}).Fields("replies").Do()
+	if err != nil || len(masked.Replies) != 1 {
+		t.Fatalf("batch with grid-free response mask: %#v (%v)", masked, err)
+	}
+}
+
+func TestOfficialSheetsGridReadbackLimitCountsWideRows(t *testing.T) {
+	srv := httptest.NewServer(server.Handler())
+	defer srv.Close()
+	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{Sheets: []*sheets.Sheet{{Properties: &sheets.SheetProperties{
+		Title: "Wide", GridProperties: &sheets.GridProperties{RowCount: 60, ColumnCount: 18278},
+	}}}}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One value at the right edge of each row stores every cell position to
+	// its left: 55 rows of 18,278 positions exceed the budget.
+	for row := 1; row <= 55; row++ {
+		if _, err := api.Spreadsheets.Values.Update(created.SpreadsheetId, fmt.Sprintf("Wide!ZZZ%d", row), &sheets.ValueRange{Values: [][]any{{"x"}}}).ValueInputOption("RAW").Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = api.Spreadsheets.Get(created.SpreadsheetId).IncludeGridData(true).Do()
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
+		t.Fatalf("wide grid readback over the limit: %v", err)
 	}
 }

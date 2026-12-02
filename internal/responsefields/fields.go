@@ -47,6 +47,53 @@ func KnownField(schemaName, field string) bool {
 	return s != nil && (s.Fields[field] != nil || s.Map != nil)
 }
 
+// Selects reports whether the request's fields mask can include the value at
+// path. An absent or unparsable mask selects everything; Wrap rejects
+// unparsable masks before the handler runs.
+func Selects(r *http.Request, path ...string) bool {
+	// ParseQuery keeps well-formed pairs even when another pair is malformed.
+	query, _ := url.ParseQuery(r.URL.RawQuery)
+	if query.Get("fields") == "" {
+		return true
+	}
+	p := parser{text: query.Get("fields")}
+	selected, err := p.list(false)
+	if err != nil {
+		return true
+	}
+	for _, name := range path {
+		if selected.leaf {
+			return true
+		}
+		next := selected.fields[name]
+		if next == nil {
+			next = selected.fields["*"]
+		}
+		if next == nil {
+			return false
+		}
+		selected = next
+	}
+	return true
+}
+
+// Documented reports whether an official discovery method with a response
+// schema matches the escaped request path. Methods without a response body are
+// not in the contracts and are never reported.
+func Documented(method, escapedPath string) bool {
+	loadOnce.Do(load)
+	if loadErr != nil {
+		return false
+	}
+	escapedPath = strings.TrimRight(escapedPath, "/")
+	for _, route := range contractData.Routes {
+		if route.Method == method && route.pattern.MatchString(escapedPath) {
+			return true
+		}
+	}
+	return false
+}
+
 func load() {
 	loadErr = json.Unmarshal(rawContracts, &contractData)
 	if loadErr != nil {

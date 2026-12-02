@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/misfitdev/floci-gws/internal/callback"
+	"github.com/misfitdev/floci-gws/internal/responsefields"
 )
 
 type object = map[string]any
@@ -31,44 +32,57 @@ type record struct {
 	photo              object
 	settings           object
 	settingsNormalized bool
-	labels             map[string]string
-	createdAt          string
-	updatedAt          string
+	// credentialEpoch advances whenever a user stops being an active sign-in
+	// subject, so delegated tokens issued earlier stay invalid if the user is
+	// later reactivated.
+	credentialEpoch uint64
+	labels          map[string]string
+	createdAt       string
+	updatedAt       string
 }
 
 type ref struct{ kind, id string }
 
 // Directory uses one lock domain for resource and identity invariants.
 type Directory struct {
-	mu             sync.RWMutex
-	requestMu      sync.Mutex
-	db             *sql.DB
-	durableRows    *recordRows // published after SQLite commit under requestMu
-	pending        []pendingNotice
-	resetOutbox    bool
-	deliveryStop   chan struct{}
-	deliveryDone   chan struct{}
-	processLock    io.Closer
-	storageErr     error
-	closeOnce      sync.Once
-	closeErr       error
-	next           uint64
-	primary        string
-	configured     string
-	groups         map[string]*record
-	users          map[string]*record
-	emails         map[string]ref
-	orgUnits       map[string]map[string]*record
-	activities     []auditRecord
-	auditSeq       uint64
-	transfers      map[string]object
-	driveFiles     map[string]object
-	calendarEvents map[string]object
-	spreadsheets   map[string]*spreadsheetRecord
-	watches        map[string]*watchRegistration
-	watchWorkers   sync.WaitGroup
-	watchesClosed  bool
-	deliveryClient *http.Client
+	mu          sync.RWMutex
+	requestMu   sync.Mutex
+	db          *sql.DB
+	durableRows *recordRows // published after SQLite commit under requestMu
+	pending     []pendingNotice
+	resetOutbox bool
+	// inRequest holds memory-mode notices in pending until the request succeeds.
+	inRequest bool
+	// skipMemoryRollback trades failed-request atomicity in memory mode for
+	// avoiding a full-state snapshot on every write.
+	skipMemoryRollback bool
+	// importGeneration counts successful state imports in this process. It is
+	// not part of snapshots, so an import cannot rewind it; delegated tokens
+	// bind to it because an import can restore an older credentialEpoch.
+	importGeneration uint64
+	deliveryStop     chan struct{}
+	deliveryDone     chan struct{}
+	processLock      io.Closer
+	storageErr       error
+	closeOnce        sync.Once
+	closeErr         error
+	next             uint64
+	primary          string
+	configured       string
+	groups           map[string]*record
+	users            map[string]*record
+	emails           map[string]ref
+	orgUnits         map[string]map[string]*record
+	activities       []auditRecord
+	auditSeq         uint64
+	transfers        map[string]object
+	driveFiles       map[string]object
+	calendarEvents   map[string]object
+	spreadsheets     map[string]*spreadsheetRecord
+	watches          map[string]*watchRegistration
+	watchWorkers     sync.WaitGroup
+	watchesClosed    bool
+	deliveryClient   *http.Client
 }
 
 func New() *Directory {
@@ -315,6 +329,10 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, missing("route not found"))
 		return
 	}
+	if err := responseFormat(r, "media", "proto"); err != nil {
+		writeError(w, err)
+		return
+	}
 	parts = parts[3:]
 	var result any
 	var status int
@@ -326,9 +344,7 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result, status, err = d.usersRoute(r, parts[1:])
 	case "users:createGuest":
 		if len(parts) == 1 && r.Method == http.MethodPost {
-			d.mu.Lock()
-			result, status, err = d.insertGuest(r)
-			d.mu.Unlock()
+			result, status, err = d.locked(func() (any, int, error) { return d.insertGuest(r) })
 		} else {
 			err = missing("route not found")
 		}
@@ -336,14 +352,16 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result, status, err = d.orgUnitsRoute(r, parts[1:])
 	case "channels":
 		if len(parts) == 2 && parts[1] == "stop" && r.Method == http.MethodPost {
-			d.mu.Lock()
-			result, status, err = d.stopChannel(r, "directory")
-			d.mu.Unlock()
+			result, status, err = d.locked(func() (any, int, error) { return d.stopChannel(r, "directory") })
 		} else {
 			err = missing("route not found")
 		}
 	default:
 		err = missing("route not found")
+	}
+	var routeErr *apiError
+	if errors.As(err, &routeErr) && routeErr.status == http.StatusNotFound && routeErr.text == "route not found" && responsefields.Documented(r.Method, r.URL.EscapedPath()) {
+		err = unsupported("this Directory method is not implemented")
 	}
 	if err != nil {
 		writeError(w, err)
@@ -354,4 +372,19 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, status, result)
+}
+
+func (d *Directory) locked(fn func() (any, int, error)) (any, int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return fn()
+}
+
+// DisableMemoryRollback stops memory mode from snapshotting state before each
+// write. A failed write can then leave partial changes; its notices are still
+// discarded. SQLite mode always snapshots.
+func (d *Directory) DisableMemoryRollback() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.skipMemoryRollback = true
 }

@@ -407,3 +407,44 @@ func TestPersistentDeletedUserDoesNotKeepOrganizationalUnitAlive(t *testing.T) {
 		t.Fatalf("restored: %#v %v", restored, err)
 	}
 }
+
+func TestPersistentFailedCommitDoesNotWedgeLaterWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.db")
+	srv, closeServer := openPersistentTestServer(t, path, "example.test")
+	defer func() { closeServer() }()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir, err := directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The dangling edge violates a deferred foreign key, so the statement
+	// succeeds and the failure surfaces at COMMIT.
+	if _, err := db.Exec(`CREATE TRIGGER dangling_edge AFTER INSERT ON workspace_resources WHEN NEW.kind='group' BEGIN
+		INSERT INTO resource_relations (organization,owner_kind,owner_id,relation,target_kind,target_id) VALUES (NEW.organization,'group',NEW.id,'membership','user','missing');
+	END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = dir.Groups.Insert(&directory.Group{Email: "rejected@example.test", Name: "Rejected"}).Do()
+	wantErrorCode(t, err, http.StatusInternalServerError)
+	if _, err := db.Exec("DROP TRIGGER dangling_edge"); err != nil {
+		t.Fatal(err)
+	}
+	group, err := dir.Groups.Insert(&directory.Group{Email: "retried@example.test", Name: "Retried"}).Do()
+	if err != nil {
+		t.Fatalf("write after failed COMMIT: %v", err)
+	}
+	closeServer()
+	srv, closeServer = openPersistentTestServer(t, path, "example.test")
+	dir, err = directory.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := dir.Groups.List().Customer("my_customer").Do()
+	if err != nil || len(list.Groups) != 1 || list.Groups[0].Id != group.Id || list.Groups[0].Email != "retried@example.test" {
+		t.Fatalf("durable groups after restart: %#v (%v)", list, err)
+	}
+}

@@ -457,3 +457,182 @@ func TestDWDRejectsIncompleteConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestDWDAssertionReplayReturnsSameBearerWithoutUsingQuota(t *testing.T) {
+	d, closeServer := openDWDTest(t, "", false)
+	defer closeServer()
+	d.seedAdmin()
+	key := newDWDKey(t)
+	grant := grantFor(t, key)
+	grant.Scopes = []string{directory.AdminDirectoryGroupScope}
+	d.write(http.MethodPut, dwdGrantPath, d.control, grant, http.StatusOK)
+	c := d.tokenConfig(key, dwdAdminEmail, directory.AdminDirectoryGroupScope)
+	assertion := func(iat time.Time) string {
+		signed, err := jws.Encode(&jws.Header{Algorithm: "RS256", Typ: "JWT", KeyID: c.PrivateKeyID}, &jws.ClaimSet{
+			Iss: c.Email, Sub: c.Subject, Aud: c.TokenURL, Scope: c.Scopes[0], Iat: iat.Unix(), Exp: iat.Add(time.Hour).Unix(),
+		}, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+	exchange := func(signed string) (int, map[string]any) {
+		status, _, raw := oidcRequest(t, http.MethodPost, c.TokenURL,
+			strings.NewReader(url.Values{"grant_type": {dwdGrantType}, "assertion": {signed}}.Encode()),
+			"application/x-www-form-urlencoded", "")
+		var body map[string]any
+		_ = json.Unmarshal([]byte(raw), &body)
+		return status, body
+	}
+	replayed := assertion(time.Now())
+	status, first := exchange(replayed)
+	if status != http.StatusOK || first["access_token"] == nil {
+		t.Fatalf("first exchange: %d %v", status, first)
+	}
+	// More replays than the per-grant quota must not consume it.
+	for i := range 600 {
+		status, again := exchange(replayed)
+		if status != http.StatusOK || again["access_token"] != first["access_token"] {
+			t.Fatalf("replay %d: %d %v", i, status, again)
+		}
+	}
+	status, fresh := exchange(assertion(time.Now().Add(-time.Second)))
+	if status != http.StatusOK || fresh["access_token"] == first["access_token"] {
+		t.Fatalf("fresh assertion after replays: %d %v", status, fresh)
+	}
+	if _, err := d.directory(first["access_token"].(string)).Groups.List().Customer("my_customer").Do(); err != nil {
+		t.Fatalf("replayed bearer unusable: %v", err)
+	}
+
+	// Revocation removes the bearer; a replay then gets nothing usable.
+	d.write(http.MethodDelete, dwdGrantPath, d.control, nil, http.StatusNoContent)
+	if status, body := exchange(replayed); status == http.StatusOK {
+		t.Fatalf("replay after revocation succeeded: %v", body)
+	}
+	_, err := d.directory(first["access_token"].(string)).Groups.List().Customer("my_customer").Do()
+	checkDWDStatus(t, err, http.StatusUnauthorized)
+	d.write(http.MethodPut, dwdGrantPath, d.control, grant, http.StatusOK)
+	status, regranted := exchange(replayed)
+	if status != http.StatusOK || regranted["access_token"] == first["access_token"] {
+		t.Fatalf("replay after re-grant reused a revoked bearer: %d %v", status, regranted)
+	}
+}
+
+func TestDWDReactivatedSubjectDoesNotReviveOldBearer(t *testing.T) {
+	d, closeServer := openDWDTest(t, filepath.Join(t.TempDir(), "workspace.db"), false)
+	defer closeServer()
+	d.seedAdmin()
+	key := newDWDKey(t)
+	d.write(http.MethodPut, dwdGrantPath, d.control, grantFor(t, key), http.StatusOK)
+	admin := d.directory(d.token(key, dwdAdminEmail, dwdScopes...))
+	staff, err := admin.Users.Insert(&directory.User{
+		PrimaryEmail: dwdStaffEmail, Password: "test-only-password",
+		Name: &directory.UserName{GivenName: "Staff", FamilyName: "Member"},
+	}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := d.tokenConfig(key, dwdStaffEmail, sheets.SpreadsheetsScope)
+	staffAssertion := func() string {
+		now := time.Now()
+		signed, err := jws.Encode(&jws.Header{Algorithm: "RS256", Typ: "JWT", KeyID: c.PrivateKeyID}, &jws.ClaimSet{
+			Iss: c.Email, Sub: c.Subject, Aud: c.TokenURL, Scope: c.Scopes[0], Iat: now.Unix(), Exp: now.Add(time.Hour).Unix(),
+		}, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+	exchangeStaff := func(signed string) string {
+		status, _, raw := oidcRequest(t, http.MethodPost, c.TokenURL,
+			strings.NewReader(url.Values{"grant_type": {dwdGrantType}, "assertion": {signed}}.Encode()),
+			"application/x-www-form-urlencoded", "")
+		var body map[string]any
+		if status != http.StatusOK || json.Unmarshal([]byte(raw), &body) != nil {
+			t.Fatalf("staff exchange: %d %s", status, raw)
+		}
+		return body["access_token"].(string)
+	}
+	// Sheets create needs no administrator role, so it isolates token validity.
+	createSheet := func(token string) error {
+		api, err := sheets.NewService(t.Context(), d.options(token)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+		return err
+	}
+	for _, tc := range []struct {
+		name               string
+		deactivate, revive *directory.User
+	}{
+		{"suspend", &directory.User{Suspended: true}, &directory.User{Suspended: false, ForceSendFields: []string{"Suspended"}}},
+		{"archive", &directory.User{Archived: true}, &directory.User{Archived: false, ForceSendFields: []string{"Archived"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signed := staffAssertion()
+			old := exchangeStaff(signed)
+			if err := createSheet(old); err != nil {
+				t.Fatalf("token before %s: %v", tc.name, err)
+			}
+			if _, err := admin.Users.Patch(staff.Id, tc.deactivate).Do(); err != nil {
+				t.Fatal(err)
+			}
+			// Reactivate before the old bearer is presented again.
+			if _, err := admin.Users.Patch(staff.Id, tc.revive).Do(); err != nil {
+				t.Fatal(err)
+			}
+			// Replay before presenting the old bearer: presenting it would
+			// remove it and hide a stale replay cache.
+			replayed := exchangeStaff(signed)
+			if replayed == old {
+				t.Fatalf("replay after %s returned the invalidated bearer", tc.name)
+			}
+			checkDWDStatus(t, createSheet(old), http.StatusUnauthorized)
+			if err := createSheet(replayed); err != nil {
+				t.Fatalf("replayed token after %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDWDStateImportDoesNotReviveRevokedBearer(t *testing.T) {
+	d, closeServer := openDWDTest(t, filepath.Join(t.TempDir(), "workspace.db"), false)
+	defer closeServer()
+	d.seedAdmin()
+	key := newDWDKey(t)
+	d.write(http.MethodPut, dwdGrantPath, d.control, grantFor(t, key), http.StatusOK)
+	admin := d.directory(d.token(key, dwdAdminEmail, dwdScopes...))
+	staff, err := admin.Users.Insert(&directory.User{
+		PrimaryEmail: dwdStaffEmail, Password: "test-only-password",
+		Name: &directory.UserName{GivenName: "Staff", FamilyName: "Member"},
+	}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := d.token(key, dwdStaffEmail, sheets.SpreadsheetsScope)
+	snapshot := d.write(http.MethodGet, "/_floci/state", d.control, nil, http.StatusOK)
+	if _, err := admin.Users.Patch(staff.Id, &directory.User{Suspended: true}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	// Restoring the pre-suspension snapshot rewinds the subject's state but
+	// must not revive the bearer issued before it.
+	var restored map[string]any
+	if err := json.Unmarshal(snapshot, &restored); err != nil {
+		t.Fatal(err)
+	}
+	d.write(http.MethodPost, "/_floci/state?reset=true", d.control, restored, http.StatusOK)
+	api, err := sheets.NewService(t.Context(), d.options(old)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Spreadsheets.Create(&sheets.Spreadsheet{}).Do()
+	checkDWDStatus(t, err, http.StatusUnauthorized)
+	fresh, err := sheets.NewService(t.Context(), d.options(d.token(key, dwdStaffEmail, sheets.SpreadsheetsScope))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fresh.Spreadsheets.Create(&sheets.Spreadsheet{}).Do(); err != nil {
+		t.Fatalf("fresh bearer after import: %v", err)
+	}
+}

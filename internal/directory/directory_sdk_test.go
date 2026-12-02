@@ -609,3 +609,208 @@ func TestRejectedMemberUpdateAndAliasCollisionPreserveState(t *testing.T) {
 		t.Fatalf("rejected alias persisted: %v %#v", err, aliases)
 	}
 }
+
+func TestOfficialClientCreateArchivedSuspendedUserSetsStateTimes(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	user, err := api.Users.Insert(&admin.User{
+		PrimaryEmail: "dormant@example.test", Name: &admin.UserName{GivenName: "Dormant", FamilyName: "User"},
+		Password: "test-only-password", Archived: true, Suspended: true,
+	}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := api.Users.Get(user.Id).Do()
+	if err != nil || !got.Archived || !got.Suspended || got.ArchivalTime == "" || got.SuspensionTime == "" ||
+		got.ArchivalTime != got.CreationTime || got.SuspensionTime != got.CreationTime {
+		t.Fatalf("created archived/suspended user readback: %#v (%v)", got, err)
+	}
+}
+
+func TestOfficialClientRoleFilterKeepsDirectMembershipPrecedence(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	parent, err := api.Groups.Insert(&admin.Group{Email: "parent@example.test", Name: "Parent"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := api.Groups.Insert(&admin.Group{Email: "child@example.test", Name: "Child"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ group, email, role string }{
+		{parent.Id, "person@example.test", "MEMBER"},
+		{child.Id, "person@example.test", "OWNER"},
+		{parent.Id, child.Email, "MEMBER"},
+	} {
+		if _, err := api.Members.Insert(step.group, &admin.Member{Email: step.email, Role: step.role}).Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := api.Members.List(parent.Id).IncludeDerivedMembership(true).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := map[string]string{}
+	for _, member := range all.Members {
+		roles[member.Email] = member.Role
+	}
+	if roles["person@example.test"] != "MEMBER" {
+		t.Fatalf("derived list without filter: %#v", all.Members)
+	}
+	owners, err := api.Members.List(parent.Id).IncludeDerivedMembership(true).Roles("OWNER").Do()
+	if err != nil || len(owners.Members) != 0 {
+		t.Fatalf("OWNER filter selected a shadowed derived membership: %#v (%v)", owners, err)
+	}
+	members, err := api.Members.List(parent.Id).IncludeDerivedMembership(true).Roles("MEMBER").Do()
+	if err != nil || len(members.Members) != 2 {
+		t.Fatalf("MEMBER filter: %#v (%v)", members, err)
+	}
+}
+
+func TestOfficialClientTopLevelOrgUnitReportsRootParentID(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	const customer = "C-example.test"
+	roots, err := api.Orgunits.List(customer).Type("allIncludingParent").Do()
+	if err != nil || len(roots.OrganizationUnits) != 1 || roots.OrganizationUnits[0].OrgUnitId == "" {
+		t.Fatalf("root OU: %#v (%v)", roots, err)
+	}
+	root := roots.OrganizationUnits[0]
+	created, err := api.Orgunits.Insert(customer, &admin.OrgUnit{Name: "Sales", ParentOrgUnitId: root.OrgUnitId}).Do()
+	if err != nil || created.ParentOrgUnitId != root.OrgUnitId {
+		t.Fatalf("insert response parent: %#v (%v)", created, err)
+	}
+	child, err := api.Orgunits.Insert(customer, &admin.OrgUnit{Name: "East", ParentOrgUnitPath: "/Sales"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := api.Orgunits.Patch(customer, child.OrgUnitId, &admin.OrgUnit{ParentOrgUnitPath: "/"}).Do()
+	if err != nil || moved.ParentOrgUnitId != root.OrgUnitId {
+		t.Fatalf("move-to-root response parent: %#v (%v)", moved, err)
+	}
+	got, err := api.Orgunits.Get(customer, created.OrgUnitId).Do()
+	if err != nil || got.ParentOrgUnitId != root.OrgUnitId {
+		t.Fatalf("GET parent: %#v (%v)", got, err)
+	}
+	list, err := api.Orgunits.List(customer).Type("all").Do()
+	if err != nil || len(list.OrganizationUnits) != 2 {
+		t.Fatalf("list: %#v (%v)", list, err)
+	}
+	for _, unit := range list.OrganizationUnits {
+		if unit.ParentOrgUnitId != root.OrgUnitId {
+			t.Fatalf("list parent: %#v", unit)
+		}
+	}
+}
+
+func TestOfficialClientEmailOnlyMembershipFollowsLaterUser(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	group, err := api.Groups.Insert(&admin.Group{Email: "early@example.test", Name: "Early"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Members.Insert(group.Id, &admin.Member{Email: "later@example.test"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	user, err := api.Users.Insert(&admin.User{
+		PrimaryEmail: "later@example.test", Name: &admin.UserName{GivenName: "Later", FamilyName: "User"}, Password: "test-only-password",
+	}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Members.Get(group.Id, user.Id).Do(); err != nil {
+		t.Fatalf("member by user ID: %v", err)
+	}
+	if _, err := api.Users.Aliases.Insert(user.Id, &admin.Alias{Alias: "later-alias@example.test"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Members.Insert(group.Id, &admin.Member{Email: "later-alias@example.test"}).Do(); err == nil {
+		t.Fatal("alias insert duplicated an email-only membership")
+	}
+	if got, err := api.Members.Get(group.Id, "later-alias@example.test").Do(); err != nil || got.Email != user.PrimaryEmail {
+		t.Fatalf("member by alias: %#v (%v)", got, err)
+	}
+	if got, err := api.Members.HasMember(group.Id, "later-alias@example.test").Do(); err != nil || !got.IsMember {
+		t.Fatalf("hasMember by alias: %#v (%v)", got, err)
+	}
+	groups, err := api.Groups.List().UserKey(user.Id).Do()
+	if err != nil || len(groups.Groups) != 1 || groups.Groups[0].Id != group.Id {
+		t.Fatalf("groups for user: %#v (%v)", groups, err)
+	}
+	if err := api.Users.Delete(user.Id).Do(); err != nil {
+		t.Fatal(err)
+	}
+	members, err := api.Members.List(group.Id).Do()
+	if err != nil || len(members.Members) != 0 {
+		t.Fatalf("deleted user's membership remained: %#v (%v)", members, err)
+	}
+	read, err := api.Groups.Get(group.Id).Do()
+	if err != nil || read.DirectMembersCount != 0 {
+		t.Fatalf("group count after user deletion: %#v (%v)", read, err)
+	}
+}
+
+func TestOfficialClientCrossCustomerEmailMemberStaysUnlinked(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	user, err := api.Users.Insert(&admin.User{
+		PrimaryEmail: "u@a.test", Name: &admin.UserName{GivenName: "U", FamilyName: "User"}, Password: "test-only-password",
+	}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := api.Groups.Insert(&admin.Group{Email: "gb@b.test", Name: "Other customer"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Members.Insert(group.Id, &admin.Member{Email: "u@a.test"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := api.Groups.List().Domain("b.test").UserKey(user.Id).Do()
+	if err != nil || len(groups.Groups) != 0 {
+		t.Fatalf("cross-customer email member linked to user: %#v (%v)", groups, err)
+	}
+	if err := api.Users.Delete(user.Id).Do(); err != nil {
+		t.Fatal(err)
+	}
+	members, err := api.Members.List(group.Id).Do()
+	if err != nil || len(members.Members) != 1 || members.Members[0].Email != "u@a.test" {
+		t.Fatalf("cross-customer email member after user delete: %#v (%v)", members, err)
+	}
+}
+
+func TestOfficialClientDeleteUserRemovesEveryEmailOnlyMembership(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	group, err := api.Groups.Insert(&admin.Group{Email: "both@example.test", Name: "Both"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{"person@example.test", "person-alias@example.test"} {
+		if _, err := api.Members.Insert(group.Id, &admin.Member{Email: address}).Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	user, err := api.Users.Insert(&admin.User{
+		PrimaryEmail: "person@example.test", Name: &admin.UserName{GivenName: "P", FamilyName: "Person"}, Password: "test-only-password",
+	}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Users.Aliases.Insert(user.Id, &admin.Alias{Alias: "person-alias@example.test"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Users.Delete(user.Id).Do(); err != nil {
+		t.Fatal(err)
+	}
+	members, err := api.Members.List(group.Id).Do()
+	if err != nil || len(members.Members) != 0 {
+		t.Fatalf("memberships after user delete: %#v (%v)", members, err)
+	}
+	got, err := api.Groups.Get(group.Id).Do()
+	if err != nil || got.DirectMembersCount != 0 {
+		t.Fatalf("member count after user delete: %#v (%v)", got, err)
+	}
+}
