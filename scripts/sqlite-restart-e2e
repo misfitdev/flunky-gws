@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Verify that SQLite state survives a forced kill of a disposable standalone container."""
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import urllib.parse
+import urllib.request
+import uuid
+
+from compose_checks import disposable, exit_on_sigterm, images, published_port
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+GROUP = "persistent@example.test"
+
+
+def request(method, url, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    # The emulator is on loopback; an inherited proxy must not intercept it.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=15) as response:
+        return json.load(response)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="fgws-sqlite-") as temporary:
+        override = pathlib.Path(temporary) / "ports.yaml"
+        override.write_text("""services:
+  floci-gws:
+    ports: !override ["127.0.0.1::4590"]
+""")
+        project = "fgws-sqlite-" + uuid.uuid4().hex[:12]
+        image_env, tags = images(project, "floci-gws")
+        env = os.environ | image_env | {
+            "FLOCI_GWS_AUTH_MODE": "local",
+            "FLOCI_GWS_DWD_TOKEN_URL": "",
+            "FLOCI_GWS_DWD_ADMIN_TOKEN": "",
+            "FLOCI_GWS_OIDC_ISSUER": "",
+            "FLOCI_GWS_OIDC_CLIENTS": "",
+        }
+        compose = ["docker", "compose", "-p", project,
+                   "-f", "compose.yaml", "-f", "compose.persistence.yaml", "-f", str(override)]
+
+        def run(*args, timeout=120):
+            subprocess.run(compose + list(args), cwd=ROOT, env=env, check=True, timeout=timeout)
+
+        def base():
+            return "http://127.0.0.1:" + published_port(compose + ["port", "floci-gws", "4590"], ROOT, env)
+
+        with disposable(compose, env, ROOT, tags):
+            run("up", "-d", "--build", "--wait", "--wait-timeout", "120", "floci-gws", timeout=600)
+            created = request("POST", base() + "/admin/directory/v1/groups", {"email": GROUP, "name": "Persistent"})
+            run("kill", "floci-gws", timeout=30)
+            run("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "floci-gws")
+            read = request("GET", base() + "/admin/directory/v1/groups/" + urllib.parse.quote(created["id"], safe=""))
+            if read.get("id") != created["id"] or read.get("email") != GROUP:
+                raise RuntimeError(f"group after forced restart: {read}")
+    print("PASS: SQLite state survives a forced container kill")
+
+
+if __name__ == "__main__":
+    exit_on_sigterm()
+    main()

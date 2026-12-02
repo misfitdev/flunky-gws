@@ -11,6 +11,7 @@ services:
       FLOCI_GWS_DWD_ADMIN_TOKEN: ${FLOCI_GWS_DWD_ADMIN_TOKEN:-}
       FLOCI_GWS_OIDC_ISSUER: ${FLOCI_GWS_OIDC_ISSUER:-}
       FLOCI_GWS_OIDC_CLIENTS: ${FLOCI_GWS_OIDC_CLIENTS:-}
+      FLOCI_GWS_MEMORY_ROLLBACK: ${FLOCI_GWS_MEMORY_ROLLBACK:-on}
       FLOCI_GWS_DOMAIN: example.test
       FLOCI_GWS_STORAGE_MODE: sqlite
       FLOCI_GWS_DB_PATH: /state/workspace.db
@@ -30,8 +31,11 @@ services:
       FLOCI_GCP_STORAGE_MODE: persistent
       FLOCI_GCP_STORAGE_PERSISTENT_PATH: /app/data
     volumes: [gcp-state:/app/data]
+    read_only: true
+    tmpfs: ['/tmp']
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    pids_limit: 512
   workspace-e2e:
     profiles: [e2e]
     build:
