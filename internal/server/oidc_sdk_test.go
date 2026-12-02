@@ -501,6 +501,9 @@ func TestOIDCStateImportRevokesEarlierBearers(t *testing.T) {
 		return token
 	}
 	old := signIn()
+	// An unredeemed code from before the import must not redeem after it.
+	pendingVerifier := oauth2.GenerateVerifier()
+	pending := oidcRedirect(t, http.MethodGet, config.AuthCodeURL("s", oauth2.SetAuthURLParam("login_hint", oidcEmail), oauth2.S256ChallengeOption(pendingVerifier)), nil).Get("code")
 	// The import keeps the same user ID and email, so only the state
 	// generation distinguishes the old bearer.
 	status, _, snapshot := oidcRequest(t, http.MethodGet, test.URL+"/_floci/state", nil, "", "")
@@ -513,7 +516,40 @@ func TestOIDCStateImportRevokesEarlierBearers(t *testing.T) {
 	if _, err := provider.UserInfo(t.Context(), oauth2.StaticTokenSource(old)); err == nil {
 		t.Fatal("UserInfo accepted a bearer issued before the state import")
 	}
+	_, err := config.Exchange(t.Context(), pending, oauth2.VerifierOption(pendingVerifier))
+	var failure *oauth2.RetrieveError
+	if !errors.As(err, &failure) || failure.ErrorCode != "invalid_grant" {
+		t.Fatalf("code issued before the import: %v", err)
+	}
 	if _, err := provider.UserInfo(t.Context(), oauth2.StaticTokenSource(signIn())); err != nil {
 		t.Fatalf("UserInfo with a bearer issued after the import: %v", err)
+	}
+}
+
+func TestOIDCReactivationDoesNotReviveCodesOrBearers(t *testing.T) {
+	test := newOIDCTestServer(t, "")
+	dir, provider, config := test.setup(t)
+	user := oidcUser(t, dir, oidcEmail, false)
+	hint := oauth2.SetAuthURLParam("login_hint", oidcEmail)
+	verifier := oauth2.GenerateVerifier()
+	code := oidcRedirect(t, http.MethodGet, config.AuthCodeURL("s", hint, oauth2.S256ChallengeOption(verifier)), nil).Get("code")
+	bearerVerifier := oauth2.GenerateVerifier()
+	bearer, err := config.Exchange(t.Context(), oidcRedirect(t, http.MethodGet, config.AuthCodeURL("s", hint, oauth2.S256ChallengeOption(bearerVerifier)), nil).Get("code"), oauth2.VerifierOption(bearerVerifier))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Suspend and reactivate without presenting either credential in between.
+	for _, suspended := range []bool{true, false} {
+		if _, err := dir.Users.Patch(user.Id, &directory.User{Suspended: suspended, ForceSendFields: []string{"Suspended"}}).Do(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := provider.UserInfo(t.Context(), oauth2.StaticTokenSource(bearer)); err == nil {
+		t.Fatal("UserInfo accepted a bearer issued before suspension")
+	}
+	_, err = config.Exchange(t.Context(), code, oauth2.VerifierOption(verifier))
+	var failure *oauth2.RetrieveError
+	if !errors.As(err, &failure) || failure.ErrorCode != "invalid_grant" {
+		t.Fatalf("code issued before suspension: %v", err)
 	}
 }

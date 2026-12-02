@@ -636,7 +636,12 @@ func TestOfficialSheetsGridReadbackLimitCountsWideRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := api.Spreadsheets.Get(created.SpreadsheetId).IncludeGridData(true).Do()
-	if err != nil || len(got.Sheets[0].Data[0].RowData) != 55 || len(got.Sheets[0].Data[0].RowData[0].Values) != 1 {
-		t.Fatalf("grid readback after clearing the distant column: %v", err)
+	if err != nil || len(got.Sheets) != 1 || len(got.Sheets[0].Data) != 1 || len(got.Sheets[0].Data[0].RowData) != 55 {
+		t.Fatalf("grid readback after clearing the distant column: %#v (%v)", got, err)
+	}
+	for row, data := range got.Sheets[0].Data[0].RowData {
+		if len(data.Values) != 1 {
+			t.Fatalf("row %d keeps %d cells after clearing, want 1", row+1, len(data.Values))
+		}
 	}
 }

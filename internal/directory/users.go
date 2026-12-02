@@ -422,14 +422,15 @@ func (d *Directory) deleteUser(user *record) (any, int, error) {
 	id := str(user.data, "id")
 	// Same-customer groups can hold email-only rows for the primary address
 	// and each alias; other customers reference the user by ID only.
-	addresses := map[string]bool{strings.ToLower(primaryEmail(user)): true}
-	for _, alias := range user.aliases {
-		addresses[strings.ToLower(alias)] = true
+	// EqualFold matches findMember; lowercasing differs for some Unicode.
+	addresses := append([]string{primaryEmail(user)}, user.aliases...)
+	matches := func(email string) bool {
+		return slices.ContainsFunc(addresses, func(address string) bool { return strings.EqualFold(address, email) })
 	}
 	for _, group := range d.groups {
 		removed := false
 		for key, member := range group.members {
-			if key == id || group.customer == user.customer && str(member.data, "type") == "USER" && addresses[strings.ToLower(str(member.data, "email"))] {
+			if key == id || group.customer == user.customer && str(member.data, "type") == "USER" && matches(str(member.data, "email")) {
 				delete(group.members, key)
 				removed = true
 			}

@@ -126,17 +126,38 @@ func TestOfficialReportsPageTokenStableAcrossNewActivity(t *testing.T) {
 	}
 	state := fixtureRequest(t, http.MethodGet, srv.URL+"/_floci/state", nil)
 	state["activities"], state["auditSeq"], state["groups"], state["emails"] = []any{}, 0, map[string]any{}, map[string]any{}
-	raw, _ := json.Marshal(state)
-	resp, err := http.Post(srv.URL+"/_floci/state?reset=true", "application/json", bytes.NewReader(raw))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("reset import: %v %s", err, body)
+	importState := func(snapshot map[string]any) {
+		t.Helper()
+		raw, _ := json.Marshal(snapshot)
+		resp, err := http.Post(srv.URL+"/_floci/state?reset=true", "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("reset import: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("reset import: %d %s", resp.StatusCode, body)
+		}
 	}
-	resp.Body.Close()
+	importState(state)
 	for _, name := range []string{"r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"} {
 		create(name)
 	}
 	_, err = api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).PageToken(first.NextPageToken).Do()
+	wantErrorCode(t, err, http.StatusBadRequest)
+
+	// A replacement that keeps the cursor activity's sequence and time but
+	// changes its content is a different history too.
+	second, err := api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).Do()
+	if err != nil || second.NextPageToken == "" {
+		t.Fatalf("page before forged import: %#v (%v)", second, err)
+	}
+	state = fixtureRequest(t, http.MethodGet, srv.URL+"/_floci/state", nil)
+	activities := state["activities"].([]any)
+	newest := activities[len(activities)-1].(map[string]any)["data"].(map[string]any)
+	newest["ipAddress"] = "203.0.113.9"
+	importState(state)
+	_, err = api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).PageToken(second.NextPageToken).Do()
 	wantErrorCode(t, err, http.StatusBadRequest)
 	_, err = api.Activities.List("all", "admin").DeviceFilter(`deviceType="ANDROID"`).Do()
 	wantErrorCode(t, err, http.StatusNotImplemented)

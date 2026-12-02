@@ -3,7 +3,10 @@ package directory
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,6 +19,7 @@ func TestLegacyPersistedStateOpensButStrictImportRejects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	raw, err := store.encodeState()
 	if err != nil {
 		t.Fatal(err)
@@ -55,12 +59,25 @@ func TestLegacyPersistedStateOpensButStrictImportRejects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy database did not open: %v", err)
 	}
-	defer reopened.Close()
-	after, err := reopened.encodeState()
-	if err == nil {
-		err = reopened.commitState(context.Background(), after)
+	t.Cleanup(func() { _ = reopened.Close() })
+	if reopened.driveFiles["50"] == nil || reopened.watches[" padded "] == nil {
+		t.Fatalf("legacy records dropped on open: drive=%v watch=%v", reopened.driveFiles["50"], reopened.watches[" padded "])
 	}
+	w := httptest.NewRecorder()
+	reopened.PersistedHTTP(reopened).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/admin/directory/v1/groups",
+		strings.NewReader(`{"email":"after@example.test","name":"After"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("write after opening legacy database: %d %s", w.Code, w.Body)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final, err := OpenForDomain("example.test", path)
 	if err != nil {
-		t.Fatalf("write after opening legacy database: %v", err)
+		t.Fatal(err)
+	}
+	defer final.Close()
+	if final.emails["after@example.test"].id == "" || final.driveFiles["50"] == nil || final.watches[" padded "] == nil {
+		t.Fatal("restart lost the new write or the legacy records")
 	}
 }

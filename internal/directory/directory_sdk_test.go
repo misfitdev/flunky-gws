@@ -814,3 +814,32 @@ func TestOfficialClientDeleteUserRemovesEveryEmailOnlyMembership(t *testing.T) {
 		t.Fatalf("member count after user delete: %#v (%v)", got, err)
 	}
 }
+
+func TestOfficialClientDeleteUserMatchesMembershipCaseFolding(t *testing.T) {
+	api, done := client(t)
+	defer done()
+	group, err := api.Groups.Insert(&admin.Group{Email: "fold@example.test", Name: "Fold"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// strings.EqualFold matches final sigma and sigma; ToLower does not.
+	if _, err := api.Members.Insert(group.Id, &admin.Member{Email: "ς@example.test"}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	user, err := api.Users.Insert(&admin.User{
+		PrimaryEmail: "σ@example.test", Name: &admin.UserName{GivenName: "S", FamilyName: "Sigma"}, Password: "test-only-password",
+	}).Do()
+	if err != nil {
+		t.Skipf("Directory rejects the Unicode address: %v", err)
+	}
+	if _, err := api.Members.Get(group.Id, user.Id).Do(); err != nil {
+		t.Skipf("membership lookup does not fold these addresses: %v", err)
+	}
+	if err := api.Users.Delete(user.Id).Do(); err != nil {
+		t.Fatal(err)
+	}
+	members, err := api.Members.List(group.Id).Do()
+	if err != nil || len(members.Members) != 0 {
+		t.Fatalf("membership after delete: %#v (%v)", members, err)
+	}
+}

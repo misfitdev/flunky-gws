@@ -75,6 +75,21 @@ func Selects(r *http.Request, path ...string) bool {
 	return true
 }
 
+// canonicalPath matches the Directory dispatcher, which trims trailing slashes
+// and decodes each segment before routing. Re-escaping each decoded segment
+// gives one spelling per route while an escaped slash stays inside its segment.
+func canonicalPath(escapedPath string) (string, bool) {
+	segments := strings.Split(strings.TrimRight(escapedPath, "/"), "/")
+	for i, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil {
+			return escapedPath, false
+		}
+		segments[i] = url.PathEscape(decoded)
+	}
+	return strings.Join(segments, "/"), true
+}
+
 // Documented reports whether an official discovery method with a response
 // schema matches the escaped request path. Methods without a response body are
 // not in the contracts and are never reported.
@@ -83,19 +98,10 @@ func Documented(method, escapedPath string) bool {
 	if loadErr != nil {
 		return false
 	}
-	// The Directory dispatcher decodes each segment before routing, so match
-	// decoded literals. A segment that decodes to "/" cannot match a literal.
-	segments := strings.Split(strings.TrimRight(escapedPath, "/"), "/")
-	for i, segment := range segments {
-		decoded, err := url.PathUnescape(segment)
-		if err != nil {
-			return false
-		}
-		if !strings.Contains(decoded, "/") {
-			segments[i] = url.PathEscape(decoded)
-		}
+	escapedPath, ok := canonicalPath(escapedPath)
+	if !ok {
+		return false
 	}
-	escapedPath = strings.Join(segments, "/")
 	for _, route := range contractData.Routes {
 		if route.Method == method && route.pattern.MatchString(escapedPath) {
 			return true
@@ -375,7 +381,7 @@ func Wrap(next http.Handler) http.Handler {
 		var responseSchema *schema
 		path := r.URL.EscapedPath()
 		if strings.HasPrefix(path, "/admin/directory/v1/") {
-			path = strings.TrimRight(path, "/")
+			path, _ = canonicalPath(path)
 		}
 		for _, route := range contractData.Routes {
 			if route.Method == r.Method && route.pattern.MatchString(path) {

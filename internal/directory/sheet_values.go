@@ -425,7 +425,10 @@ func (a a1Range) clear() {
 		for col := a.startCol; col < min(a.endCol, len(a.tab.grid[row])); col++ {
 			a.tab.grid[row][col] = nil
 		}
+		// Drop cleared trailing cells so later reads do not walk them.
+		a.tab.grid[row] = populatedCells(a.tab.grid[row])
 	}
+	a.tab.grid = populatedRows(a.tab.grid)
 }
 
 func renderCell(value any, option string) any {

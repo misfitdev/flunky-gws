@@ -507,18 +507,19 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		}
 		limit = parsed
 	}
-	// The token names the last returned activity by sequence and recorded
-	// time. A reset or import can reuse a sequence, so both must match an
-	// activity in the current log; the prefix rejects older offset tokens.
+	// The token names the last returned activity by sequence and a hash of
+	// its content. A reset or import can reuse a sequence, so both must match
+	// an activity in the current log. Tokens from earlier formats are rejected
+	// and clients restart pagination.
 	next := len(d.activities) - 1
 	if token := q.Get("pageToken"); token != "" {
 		decoded, err := base64.RawURLEncoding.DecodeString(token)
 		if err != nil {
 			return nil, 0, bad("invalid pageToken")
 		}
-		raw, ok := strings.CutPrefix(string(decoded), "after:")
-		sequence, at, hasTime := strings.Cut(raw, ":")
-		if !ok || !hasTime {
+		raw, ok := strings.CutPrefix(string(decoded), "v2:")
+		sequence, fingerprint, hasFingerprint := strings.Cut(raw, ":")
+		if !ok || !hasFingerprint {
 			return nil, 0, bad("invalid pageToken")
 		}
 		cursor, err := strconv.ParseUint(sequence, 10, 64)
@@ -528,7 +529,7 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		index, found := slices.BinarySearchFunc(d.activities, cursor, func(a auditRecord, target uint64) int {
 			return cmp.Compare(a.sequence, target)
 		})
-		if !found || strconv.FormatInt(d.activities[index].at.UnixNano(), 10) != at {
+		if !found || activityFingerprint(d.activities[index]) != fingerprint {
 			return nil, 0, bad("invalid pageToken")
 		}
 		next = index - 1
@@ -560,9 +561,20 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 	}
 	result := object{"kind": "reports#activities", "items": items}
 	if hasMore {
-		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte("after:" + strconv.FormatUint(last.sequence, 10) + ":" + strconv.FormatInt(last.at.UnixNano(), 10)))
+		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte("v2:" + strconv.FormatUint(last.sequence, 10) + ":" + activityFingerprint(*last)))
 	}
 	return result, 200, nil
+}
+
+// activityFingerprint identifies an activity's content, so a replacement
+// that reuses a sequence and time is still distinguished.
+func activityFingerprint(a auditRecord) string {
+	raw, _ := json.Marshal(struct {
+		Data object    `json:"data"`
+		At   time.Time `json:"at"`
+	}{a.data, a.at})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
 }
 
 func unsupportedReportsFilter(q url.Values, watch bool) error {

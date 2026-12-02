@@ -182,3 +182,29 @@ func TestFailedStateImportDoesNotAdvanceImportGeneration(t *testing.T) {
 		t.Fatalf("committed import generation = %d (pending %v)", store.importGeneration, store.importPending)
 	}
 }
+
+func TestFailedImportWithoutRollbackStillRetiresCredentials(t *testing.T) {
+	store, err := NewForDomain("example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.DisableMemoryRollback()
+	raw, err := store.encodeState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot stateSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	// Without a snapshot the import stays applied after the late failure.
+	store.PersistedHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := store.importState(r, snapshot); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/_floci/state?reset=true", nil))
+	if store.importGeneration != 1 {
+		t.Fatalf("import generation = %d, want 1", store.importGeneration)
+	}
+}

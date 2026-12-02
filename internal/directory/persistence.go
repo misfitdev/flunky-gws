@@ -1161,7 +1161,9 @@ func (d *Directory) serveWithoutSnapshot(w *responseBuffer, r *http.Request, nex
 				d.deliverMemoryLocked(notice)
 			}
 		}
-		d.publishImportLocked(succeeded)
+		// Without a snapshot a failed import is not undone, so its tokens
+		// must be retired either way.
+		d.publishImportLocked(true)
 		d.pending = nil
 		d.inRequest = false
 	}()
