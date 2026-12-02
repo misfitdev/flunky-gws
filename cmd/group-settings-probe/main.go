@@ -133,7 +133,9 @@ func run(mode, endpoint, domain, output, suite string) (runErr error) {
 	address := name + "@" + domain
 	group, err := dir.Groups.Insert(&directory.Group{Email: address, Name: name}).Context(ctx).Do()
 	if err != nil {
-		return fmt.Errorf("create disposable group %s: %w", address, err)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return probegroup.CreateFailed(cleanupCtx, dir, address, name, wait, err)
 	}
 	removed := false
 	addresses := []string{address}
@@ -322,11 +324,12 @@ func run(mode, endpoint, domain, output, suite string) (runErr error) {
 			readbackWait = 2 * time.Second
 		}
 		if err := probegroup.Wait(ctx, readbackWait); err != nil {
-			return err
+			// The mutation already ran; keep its observed result.
+			return errors.Join(err, encode.Encode(result))
 		}
 		got, err := settings.Groups.Get(address).Context(ctx).Do()
 		if err != nil {
-			return fmt.Errorf("%s readback: %w", test.name, err)
+			return errors.Join(fmt.Errorf("%s readback: %w", test.name, err), encode.Encode(result))
 		}
 		result.Readback = snapshot(got)
 		if err := encode.Encode(result); err != nil {
@@ -443,11 +446,12 @@ func probeRaw(ctx context.Context, client *http.Client, base string, settings *g
 			readbackWait = 2 * time.Second
 		}
 		if err := probegroup.Wait(ctx, readbackWait); err != nil {
-			return err
+			// The mutation already ran; keep its observed result.
+			return errors.Join(err, encode.Encode(result))
 		}
 		got, err := settings.Groups.Get(address).Context(ctx).Do()
 		if err != nil {
-			return fmt.Errorf("raw %s readback: %w", test.name, err)
+			return errors.Join(fmt.Errorf("raw %s readback: %w", test.name, err), encode.Encode(result))
 		}
 		result.Readback = snapshot(got)
 		if err := encode.Encode(result); err != nil {

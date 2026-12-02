@@ -1,13 +1,16 @@
 package probegroup
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	directory "google.golang.org/api/admin/directory/v1"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -67,5 +70,67 @@ func TestRejectedDeleteDoesNotTurnMissingLookupIntoSuccess(t *testing.T) {
 				t.Fatalf("delete HTTP %d followed by 404: %v", status, err)
 			}
 		})
+	}
+}
+
+func TestDeleteUnconfirmedRequiresRunIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name, lookup string
+		status       int
+		deleted      bool
+	}{
+		{"owned", `{"id":"g1","email":"probe@example.test","name":"probe-run"}`, 200, true},
+		{"foreign name", `{"id":"g1","email":"probe@example.test","name":"someone-else"}`, 200, false},
+		{"alias of other group", `{"id":"g1","email":"other@example.test","name":"probe-run"}`, 200, false},
+		{"never visible", `{"error":{"code":404,"message":"not found"}}`, 404, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var deletes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodDelete && r.URL.Path == "/admin/directory/v1/groups/g1":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/g1":
+					fmt.Fprint(w, test.lookup)
+				case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/probe@example.test":
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(test.status)
+					fmt.Fprint(w, test.lookup)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			api, err := directory.NewService(t.Context(), option.WithoutAuthentication(), option.WithEndpoint(srv.URL+"/"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = DeleteUnconfirmed(t.Context(), api, "probe@example.test", "probe-run", 0)
+			if test.deleted != (err == nil) || test.deleted != (deletes.Load() == 1) {
+				t.Fatalf("err=%v deletes=%d, want deleted %t", err, deletes.Load(), test.deleted)
+			}
+			if err != nil && !strings.Contains(err.Error(), "probe@example.test") {
+				t.Fatalf("error does not name the address for manual verification: %v", err)
+			}
+		})
+	}
+}
+
+func TestCreateOutcomeUnknown(t *testing.T) {
+	for _, test := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{errors.New("connection reset"), true},
+		{&googleapi.Error{Code: 502}, true},
+		{&googleapi.Error{Code: 409}, false},
+		{&googleapi.Error{Code: 400}, false},
+	} {
+		if got := CreateOutcomeUnknown(test.err); got != test.want {
+			t.Errorf("CreateOutcomeUnknown(%v) = %t", test.err, got)
+		}
 	}
 }

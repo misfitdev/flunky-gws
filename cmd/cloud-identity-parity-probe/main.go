@@ -251,97 +251,100 @@ func run(c configuration) (runErr error) {
 	// Cleanup uses a fresh deadline even if the main probe times out. Track
 	// resource names before testing mutations, and verify the prefix before delete.
 	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cleanupCancel()
 		for i := len(groups) - 1; i >= 0; i-- {
-			group := groups[i]
-			var cleanupErr error
-			deleteUncertain := false
-			for attempt := 0; attempt < 20; attempt++ {
-				if group.Name == "" {
-					lookup, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
+			// Each fixture gets its own deadline so a slow lookup for an
+			// unconfirmed create cannot starve cleanup of confirmed groups.
+			func() {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cleanupCancel()
+				group := groups[i]
+				var cleanupErr error
+				deleteUncertain := false
+				for attempt := 0; attempt < 20; attempt++ {
+					if group.Name == "" {
+						lookup, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
+						if err != nil {
+							cleanupErr = err
+							if err := probegroup.Wait(cleanupCtx, 2*time.Second); err != nil {
+								cleanupErr = errors.Join(cleanupErr, err)
+								break
+							}
+							continue
+						}
+						group.Name = lookup.Name
+						transport.allowed[group.Name] = group.GroupKey.Id
+					}
+					current, err := api.Groups.Get(group.Name).Context(cleanupCtx).Do()
+					if deleteUncertain && cloudIdentityAbsent(err, "Error(2017):", group.Name) {
+						_, lookupErr := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
+						if !cloudIdentityAbsent(lookupErr, "Error(2028):", group.GroupKey.Id) {
+							cleanupErr = fmt.Errorf("cannot confirm deletion by email %s: %v", group.GroupKey.Id, lookupErr)
+							if err := probegroup.Wait(cleanupCtx, time.Second); err != nil {
+								cleanupErr = errors.Join(cleanupErr, err)
+								break
+							}
+							continue
+						}
+						cleanupErr = nil
+						if postCleanup != nil {
+							runErr = errors.Join(runErr, postCleanup(group))
+						}
+						break
+					}
 					if err != nil {
 						cleanupErr = err
-						if err := probegroup.Wait(cleanupCtx, 2*time.Second); err != nil {
-							cleanupErr = errors.Join(cleanupErr, err)
-							break
-						}
-						continue
-					}
-					group.Name = lookup.Name
-					transport.allowed[group.Name] = group.GroupKey.Id
-				}
-				current, err := api.Groups.Get(group.Name).Context(cleanupCtx).Do()
-				if deleteUncertain && cloudIdentityAbsent(err, "Error(2017):", group.Name) {
-					_, lookupErr := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
-					if !cloudIdentityAbsent(lookupErr, "Error(2028):", group.GroupKey.Id) {
-						cleanupErr = fmt.Errorf("cannot confirm deletion by email %s: %v", group.GroupKey.Id, lookupErr)
 						if err := probegroup.Wait(cleanupCtx, time.Second); err != nil {
 							cleanupErr = errors.Join(cleanupErr, err)
 							break
 						}
 						continue
 					}
-					cleanupErr = nil
-					if postCleanup != nil {
-						runErr = errors.Join(runErr, postCleanup(group))
+					if current.Name != group.Name || current.GroupKey == nil || current.GroupKey.Id != group.GroupKey.Id ||
+						!strings.HasPrefix(current.DisplayName, c.prefix+"-") {
+						cleanupErr = errors.New("cleanup identity guard refused")
+						break
 					}
-					break
-				}
-				if err != nil {
-					cleanupErr = err
-					if err := probegroup.Wait(cleanupCtx, time.Second); err != nil {
+					if c.mode == "live" {
+						op, err := api.Groups.Delete(group.Name).Context(cleanupCtx).Do()
+						var status *googleapi.Error
+						deleteUncertain = deleteUncertain || err != nil && (!errors.As(err, &status) || status.Code >= 500) || op != nil && !op.Done
+						if err == nil {
+							_, err = completed(op)
+						}
+						cleanupErr = err
+					} else {
+						cleanupErr = dir.Groups.Delete(strings.TrimPrefix(group.Name, "groups/")).Context(cleanupCtx).Do()
+					}
+					if cleanupErr == nil {
+						if postCleanup != nil {
+							runErr = errors.Join(runErr, postCleanup(group))
+						}
+						fmt.Fprintln(os.Stderr, "deleted disposable", strings.TrimPrefix(group.Name, "groups/"))
+						break
+					}
+					if err := probegroup.Wait(cleanupCtx, 2*time.Second); err != nil {
 						cleanupErr = errors.Join(cleanupErr, err)
 						break
 					}
-					continue
 				}
-				if current.Name != group.Name || current.GroupKey == nil || current.GroupKey.Id != group.GroupKey.Id ||
-					!strings.HasPrefix(current.DisplayName, c.prefix+"-") {
-					cleanupErr = errors.New("cleanup identity guard refused")
-					break
+				if cleanupErr != nil {
+					runErr = errors.Join(runErr, fmt.Errorf("cleanup %s (%s), verify it manually: %w", group.Name, group.GroupKey.Id, cleanupErr))
 				}
-				if c.mode == "live" {
-					op, err := api.Groups.Delete(group.Name).Context(cleanupCtx).Do()
-					var status *googleapi.Error
-					deleteUncertain = deleteUncertain || err != nil && (!errors.As(err, &status) || status.Code >= 500) || op != nil && !op.Done
-					if err == nil {
-						_, err = completed(op)
-					}
-					cleanupErr = err
-				} else {
-					cleanupErr = dir.Groups.Delete(strings.TrimPrefix(group.Name, "groups/")).Context(cleanupCtx).Do()
-				}
-				if cleanupErr == nil {
-					if postCleanup != nil {
-						runErr = errors.Join(runErr, postCleanup(group))
-					}
-					fmt.Fprintln(os.Stderr, "deleted disposable", strings.TrimPrefix(group.Name, "groups/"))
-					break
-				}
-				if err := probegroup.Wait(cleanupCtx, 2*time.Second); err != nil {
-					cleanupErr = errors.Join(cleanupErr, err)
-					break
-				}
-			}
-			if cleanupErr != nil {
-				runErr = errors.Join(runErr, fmt.Errorf("cleanup %s: %w", group.Name, cleanupErr))
-			}
+			}()
 		}
 	}()
 	for _, label := range []string{"parent", "child", "regular"} {
 		email := c.prefix + "-" + label + "@" + c.domain
 		var group *ci.Group
 		if c.mode == "live" {
-			op, err := api.Groups.Create(&ci.Group{Parent: "customers/" + c.customer, GroupKey: &ci.EntityKey{Id: email}, DisplayName: c.prefix + "-" + label, Description: "Original", Labels: map[string]string{discussion: ""}}).InitialGroupConfig("EMPTY").Context(ctx).Do()
+			tracked, err := createLive(ctx, api, c, label, email)
+			if tracked != nil {
+				groups = append(groups, tracked)
+			}
 			if err != nil {
-				return fmt.Errorf("create disposable %s (%s): %w", label, email, err)
+				return err
 			}
-			if _, err = completed(op); err != nil {
-				return fmt.Errorf("create disposable %s: %w", email, err)
-			}
-			group = &ci.Group{GroupKey: &ci.EntityKey{Id: email}}
-			groups = append(groups, group)
+			group = tracked
 			// Creation can complete before the email lookup index converges.
 			// Retry only this uniquely created fixture, never arbitrary resources.
 			var lookup *ci.LookupGroupNameResponse
@@ -595,6 +598,27 @@ func run(c configuration) (runErr error) {
 		return err
 	}
 	return nil
+}
+
+// createLive returns a fixture for cleanup whenever the create may have
+// committed. Cleanup resolves it by email and deletes it only if its display
+// name carries this run's prefix.
+func createLive(ctx context.Context, api *ci.Service, c configuration, label, email string) (*ci.Group, error) {
+	op, err := api.Groups.Create(&ci.Group{Parent: "customers/" + c.customer, GroupKey: &ci.EntityKey{Id: email}, DisplayName: c.prefix + "-" + label, Description: "Original", Labels: map[string]string{discussion: ""}}).InitialGroupConfig("EMPTY").Context(ctx).Do()
+	tracked := &ci.Group{GroupKey: &ci.EntityKey{Id: email}}
+	if err != nil {
+		if probegroup.CreateOutcomeUnknown(err) {
+			return tracked, fmt.Errorf("create disposable %s (%s): outcome unknown, cleanup will look it up: %w", label, email, err)
+		}
+		return nil, fmt.Errorf("create disposable %s (%s): %w", label, email, err)
+	}
+	if _, err := completed(op); err != nil {
+		if op != nil && op.Done {
+			return nil, fmt.Errorf("create disposable %s (%s): %w", label, email, err)
+		}
+		return tracked, fmt.Errorf("create disposable %s (%s): outcome unknown, cleanup will look it up: %w", label, email, err)
+	}
+	return tracked, nil
 }
 
 func completed(op *ci.Operation) (*ci.Operation, error) {

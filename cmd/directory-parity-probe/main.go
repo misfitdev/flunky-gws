@@ -212,9 +212,26 @@ func run(mode, endpoint, output string) (runErr error) {
 			recordErr = errors.Join(recordErr, err)
 		}
 	}
+	createFailed := func(address, name string, createErr error) error {
+		if !probegroup.CreateOutcomeUnknown(createErr) {
+			return probegroup.CreateError(address, createErr)
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		cleanupAPI, err := directory.NewService(cleanupCtx, options(cleanupCtx)...)
+		if err != nil {
+			return errors.Join(probegroup.CreateError(address, createErr), err)
+		}
+		return probegroup.CreateFailed(cleanupCtx, cleanupAPI, address, name, cleanupDelay, createErr)
+	}
+	// A 2xx without an ID confirms nothing, so treat it as an unknown outcome.
+	errNoID := errors.New("create response has no group ID")
 	parent, err := api.Groups.Insert(&directory.Group{Email: parentEmail, Name: prefix + "-parent", Description: "Original"}).Context(ctx).Do()
+	if err == nil && parent.Id == "" {
+		err = errNoID
+	}
 	if err != nil {
-		return fmt.Errorf("create disposable parent %s: %w", parentEmail, err)
+		return createFailed(parentEmail, prefix+"-parent", err)
 	}
 	cleanupGroups = append(cleanupGroups, fixture{parent.Id, []string{parentEmail, prefix + "-renamed@" + domain}})
 	idNames[parent.Id] = "GROUP_PARENT"
@@ -289,8 +306,11 @@ func run(mode, endpoint, output string) (runErr error) {
 	value, err = api.Groups.Get(parent.Id).Fields("id,email").Context(ctx).Do()
 	record("group.fields", value, err)
 	child, err := api.Groups.Insert(&directory.Group{Email: childEmail, Name: prefix + "-child"}).Context(ctx).Do()
+	if err == nil && child.Id == "" {
+		err = errNoID
+	}
 	if err != nil {
-		return fmt.Errorf("create disposable child %s: %w", childEmail, err)
+		return createFailed(childEmail, prefix+"-child", err)
 	}
 	cleanupGroups = append(cleanupGroups, fixture{child.Id, []string{childEmail}})
 	idNames[child.Id] = "GROUP_CHILD"

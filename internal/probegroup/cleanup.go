@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	directory "google.golang.org/api/admin/directory/v1"
@@ -62,6 +63,69 @@ func Delete(ctx context.Context, api *directory.Service, id string, addresses []
 		}
 	}
 	return last
+}
+
+// CreateOutcomeUnknown reports whether a failed create may still have
+// committed: transport failures, undecodable responses, and 5xx responses do
+// not prove that the server rejected the request.
+func CreateOutcomeUnknown(err error) bool {
+	var status *googleapi.Error
+	return err != nil && (!errors.As(err, &status) || status.Code >= 500)
+}
+
+// CreateError names the requested address and, when the create may have
+// committed, asks for manual verification.
+func CreateError(address string, err error) error {
+	if CreateOutcomeUnknown(err) {
+		return fmt.Errorf("create disposable group %s: outcome unknown, verify manually whether it exists: %w", address, err)
+	}
+	return fmt.Errorf("create disposable group %s: %w", address, err)
+}
+
+// CreateFailed reports a failed create. When the create may have committed it
+// runs DeleteUnconfirmed and says whether cleanup removed the group or the
+// address still needs manual verification.
+func CreateFailed(ctx context.Context, api *directory.Service, address, name string, delay time.Duration, err error) error {
+	if !CreateOutcomeUnknown(err) {
+		return CreateError(address, err)
+	}
+	if cleanupErr := DeleteUnconfirmed(ctx, api, address, name, delay); cleanupErr != nil {
+		return errors.Join(CreateError(address, err), cleanupErr)
+	}
+	return fmt.Errorf("create disposable group %s: outcome unknown; cleanup found and deleted it: %w", address, err)
+}
+
+// DeleteUnconfirmed removes a group whose create returned no confirmed
+// identity. It deletes only a group whose primary email and run-unique name
+// both match the create request; otherwise the address is reported for manual
+// verification.
+func DeleteUnconfirmed(ctx context.Context, api *directory.Service, address, name string, delay time.Duration) error {
+	var last error
+	for attempt := 0; attempt < 6; attempt++ {
+		group, err := api.Groups.Get(address).Context(ctx).Do()
+		if err == nil {
+			if group == nil || group.Id == "" || !strings.EqualFold(group.Email, address) || group.Name != name {
+				return fmt.Errorf("group %s resolves without this run's identity; verify it manually", address)
+			}
+			if err := Delete(ctx, api, group.Id, []string{group.Email}, delay); err != nil {
+				return fmt.Errorf("delete unconfirmed group %s: %w", address, err)
+			}
+			return nil
+		}
+		last = err
+		var status *googleapi.Error
+		if errors.As(err, &status) && status.Code < 500 && status.Code != http.StatusNotFound && status.Code != http.StatusTooManyRequests {
+			break
+		}
+		// A 404 does not prove absence while a committed create propagates.
+		if attempt < 5 {
+			if err := Wait(ctx, delay); err != nil {
+				last = errors.Join(last, err)
+				break
+			}
+		}
+	}
+	return fmt.Errorf("could not confirm whether group %s was created; verify it manually: %w", address, last)
 }
 
 func isStatus(err error, status int) bool {

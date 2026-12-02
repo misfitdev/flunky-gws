@@ -65,6 +65,9 @@ func run() error {
 	})
 }
 
+// cleanupDelay spaces lookups of an unconfirmed create while it propagates.
+var cleanupDelay = 5 * time.Second
+
 var expectedEvents = []string{"CREATE_GROUP", "CHANGE_GROUP_NAME", "CHANGE_GROUP_DESCRIPTION"}
 
 func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, domain string,
@@ -75,7 +78,16 @@ func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, do
 	address := name + "@" + domain
 	group, err := dir.Groups.Insert(&directory.Group{Email: address, Name: name}).Context(ctx).Do()
 	if err != nil {
-		return fmt.Errorf("create disposable group %s: %w", address, err)
+		if !probegroup.CreateOutcomeUnknown(err) {
+			return probegroup.CreateError(address, err)
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cleanupAPI, cleanupErr := cleanupService(cleanupCtx)
+		if cleanupErr != nil {
+			return errors.Join(probegroup.CreateError(address, err), cleanupErr)
+		}
+		return probegroup.CreateFailed(cleanupCtx, cleanupAPI, address, name, cleanupDelay, err)
 	}
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -97,7 +109,13 @@ func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, do
 	seen := map[string]bool{}
 	for {
 		if err := probegroup.Wait(ctx, 5*time.Second); err != nil {
-			return fmt.Errorf("not all group activity types visible for %s: %w", address, err)
+			var missing []string
+			for _, name := range expectedEvents {
+				if !seen[name] {
+					missing = append(missing, name)
+				}
+			}
+			return fmt.Errorf("group activity %v not visible for %s: %w", missing, address, err)
 		}
 		for _, name := range expectedEvents {
 			if seen[name] {

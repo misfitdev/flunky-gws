@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/misfitdev/floci-gws/internal/server"
+	ci "google.golang.org/api/cloudidentity/v1"
+	"google.golang.org/api/option"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -69,6 +71,46 @@ func TestLiveProbeRejectsForeignEndpoint(t *testing.T) {
 	}
 	if _, err := c.RoundTrip(r); err == nil {
 		t.Fatal("foreign endpoint accepted")
+	}
+}
+
+func TestLiveCreateTracksFixtureWhenOutcomeUnknown(t *testing.T) {
+	for _, test := range []struct {
+		name, body string
+		status     int
+		tracked    bool
+		ok         bool
+	}{
+		{"lost response", `upstream reset`, http.StatusBadGateway, true, false},
+		{"pending operation", `{"done":false}`, http.StatusOK, true, false},
+		{"conflict", `{"error":{"code":409,"message":"exists"}}`, http.StatusConflict, false, false},
+		{"terminal rejection", `{"done":true,"error":{"code":3,"message":"invalid"}}`, http.StatusOK, false, false},
+		{"created", `{"done":true,"response":{}}`, http.StatusOK, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/groups" {
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.status)
+				io.WriteString(w, test.body)
+			}))
+			defer srv.Close()
+			api, err := ci.NewService(t.Context(), option.WithoutAuthentication(), option.WithEndpoint(srv.URL+"/"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := configuration{customer: "C-test", prefix: "floci-gcp-test-UNIQUE"}
+			email := "floci-gcp-test-UNIQUE-parent@example.test"
+			tracked, err := createLive(t.Context(), api, c, "parent", email)
+			if (tracked != nil) != test.tracked || (err == nil) != test.ok {
+				t.Fatalf("tracked=%v err=%v", tracked, err)
+			}
+			if tracked != nil && (tracked.GroupKey == nil || tracked.GroupKey.Id != email || tracked.Name != "") {
+				t.Fatalf("tracked fixture %+v does not resolve by the requested email", tracked)
+			}
+		})
 	}
 }
 
