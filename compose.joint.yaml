@@ -4,7 +4,7 @@ services:
     build:
       context: .
       target: runtime
-    image: floci-gws:joint
+    image: ${FLOCI_GWS_IMAGE:-floci-gws:joint}
     environment:
       FLOCI_GWS_AUTH_MODE: ${FLOCI_GWS_AUTH_MODE:-local}
       FLOCI_GWS_DWD_TOKEN_URL: ${FLOCI_GWS_DWD_TOKEN_URL:-}
@@ -37,7 +37,7 @@ services:
     build:
       context: .
       target: e2e
-    image: floci-gws-e2e:local
+    image: ${FLOCI_GWS_E2E_IMAGE:-floci-gws-e2e:local}
     environment:
       FLOCI_GWS_ENDPOINT: http://floci-gws:4590/
       FLOCI_GCP_ENDPOINT: http://floci-gcp:4588/
@@ -51,7 +51,7 @@ services:
     build:
       context: .
       target: smoke
-    image: floci-gws-smoke:joint
+    image: ${FLOCI_GWS_SMOKE_IMAGE:-floci-gws-smoke:joint}
     environment:
       FLOCI_GWS_ENDPOINT: http://floci-gws:4590/
       FLOCI_GWS_DOMAIN: example.test

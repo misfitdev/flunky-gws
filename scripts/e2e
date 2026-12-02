@@ -5,12 +5,15 @@ import pathlib
 import subprocess
 import uuid
 
+from compose_checks import disposable, exit_on_sigterm, images
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def main():
     project = "fgws-e2e-" + uuid.uuid4().hex[:12]
     compose = ["docker", "compose", "-p", project, "-f", str(ROOT / "compose.joint.yaml"), "--profile", "e2e", "--profile", "smoke"]
-    env = os.environ | {
+    image_env, tags = images(project, "floci-gws", "workspace-e2e", "standalone-smoke")
+    env = os.environ | image_env | {
         "FLOCI_GWS_AUTH_MODE": "local",
         "FLOCI_GWS_DWD_TOKEN_URL": "",
         "FLOCI_GWS_DWD_ADMIN_TOKEN": "",
@@ -22,11 +25,22 @@ def main():
         subprocess.run(compose + list(args), cwd=ROOT, env=env, check=True, timeout=timeout)
     def stage(name):
         run("run", "--rm", "--use-aliases", "workspace-e2e", name, timeout=120)
-    try:
+    with disposable(compose, env, ROOT, tags):
         run("build", "floci-gws", "workspace-e2e", "standalone-smoke", timeout=900)
+        run("pull", "--policy", "missing", "floci-gcp", timeout=600)
         run("up", "-d", "--wait", "--wait-timeout", "90", "floci-gws", "floci-gcp", timeout=120)
         stage("seed")
         run("stop", "--timeout", "15", "floci-gws", "floci-gcp", timeout=45)
+        # A successful Compose stop can hide a timeout followed by SIGKILL.
+        for service, allowed in (("floci-gws", {"0"}), ("floci-gcp", {"0", "143"})):
+            container = subprocess.check_output(compose + ["ps", "-a", "-q", service],
+                                                cwd=ROOT, env=env, text=True, timeout=15).strip()
+            state = subprocess.check_output(
+                ["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}", container],
+                cwd=ROOT, env=env, text=True, timeout=15,
+            ).split()
+            if len(state) != 3 or state[0] != "exited" or state[1] not in allowed or state[2] != "false":
+                raise RuntimeError(f"{service} did not stop gracefully: {state}")
         run("up", "-d", "--wait", "--wait-timeout", "90", "floci-gws", "floci-gcp", timeout=120)
         stage("verify")
         stage("oidc-lookup")
@@ -36,12 +50,9 @@ def main():
         stage("replay")
         stage("finish")
         run("run", "--rm", "--use-aliases", "standalone-smoke", timeout=90)
-        print("PASS: repository-owned Workspace/GCP SDK E2E, clean/forced restart, pending replay, OIDC/Directory lookup and rejection invariants", flush=True)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        subprocess.run(compose + ["logs", "--no-color", "--tail", "160"], cwd=ROOT, env=env, timeout=30, check=False)
-        raise
-    finally:
-        run("down", "--volumes", "--remove-orphans", "--timeout", "15", timeout=60)
+    print("PASS: repository-owned Workspace/GCP SDK E2E, clean/forced restart, pending replay, OIDC/Directory lookup and rejection invariants", flush=True)
+
 
 if __name__ == "__main__":
+    exit_on_sigterm()
     main()

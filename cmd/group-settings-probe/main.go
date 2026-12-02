@@ -13,10 +13,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/misfitdev/floci-gws/internal/probegroup"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	directory "google.golang.org/api/admin/directory/v1"
@@ -41,7 +44,7 @@ func main() {
 	endpoint := flag.String("endpoint", "http://127.0.0.1:4590", "local emulator origin")
 	domain := flag.String("domain", "", "test group domain; defaults to delegated admin domain")
 	output := flag.String("output", "", "JSONL output path; stdout if empty")
-	suite := flag.String("suite", "core", "core, legacy, methods, interactions, mail, archive, reply_validation, identity, invalid_enums, invalid_booleans, raw, or alias")
+	suite := flag.String("suite", "core", "core, legacy, methods, interactions, mail, archive, archive_transition, reply_validation, identity, invalid_enums, invalid_booleans, raw, or alias")
 	flag.Parse()
 	if err := run(*mode, *endpoint, *domain, *output, *suite); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -49,10 +52,18 @@ func main() {
 	}
 }
 
-func run(mode, endpoint, domain, output, suite string) error {
-	ctx := context.Background()
-	var auth option.ClientOption
-	rawClient := http.DefaultClient
+func run(mode, endpoint, domain, output, suite string) (runErr error) {
+	switch suite {
+	case "core", "legacy", "methods", "interactions", "mail", "archive", "archive_transition", "reply_validation",
+		"identity", "invalid_enums", "invalid_booleans", "raw", "alias":
+	default:
+		return fmt.Errorf("invalid suite %q", suite)
+	}
+	rawClient := &http.Client{Timeout: 15 * time.Second}
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signalCtx, 12*time.Minute)
+	defer cancel()
 	rawBase := "https://groupssettings.googleapis.com/groups/v1/groups/"
 	wait := time.Duration(0)
 	if mode == "live" {
@@ -72,14 +83,15 @@ func run(mode, endpoint, domain, output, suite string) error {
 			return err
 		}
 		cfg.Subject = admin
-		auth = option.WithTokenSource(cfg.TokenSource(ctx))
-		rawClient = oauth2.NewClient(ctx, cfg.TokenSource(ctx))
+		// Token refreshes also serve cleanup after the main probe is canceled.
+		tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, rawClient)
+		rawClient = oauth2.NewClient(tokenCtx, cfg.TokenSource(tokenCtx))
+		rawClient.Timeout = 15 * time.Second
 		wait = 8 * time.Second
 	} else if mode == "local" {
 		if domain == "" {
 			domain = "example.test"
 		}
-		auth = option.WithoutAuthentication()
 	} else {
 		return fmt.Errorf("invalid mode %q", mode)
 	}
@@ -93,7 +105,8 @@ func run(mode, endpoint, domain, output, suite string) error {
 		settingsEndpoint = origin + "/groups/v1/groups/"
 		rawBase = settingsEndpoint
 	}
-	dirOptions, settingsOptions := []option.ClientOption{auth}, []option.ClientOption{auth}
+	dirOptions := []option.ClientOption{option.WithHTTPClient(rawClient)}
+	settingsOptions := []option.ClientOption{option.WithHTTPClient(rawClient)}
 	if mode == "local" {
 		dirOptions = append(dirOptions, option.WithEndpoint(dirEndpoint))
 		settingsOptions = append(settingsOptions, option.WithEndpoint(settingsEndpoint))
@@ -112,29 +125,36 @@ func run(mode, endpoint, domain, output, suite string) error {
 		if err != nil {
 			return err
 		}
-		defer file.Close()
+		defer func() { runErr = errors.Join(runErr, file.Close()) }()
 		writer = file
 	}
 	encode := json.NewEncoder(writer)
 	name := fmt.Sprintf("floci-gcp-settings-probe-%d", time.Now().UnixNano())
 	address := name + "@" + domain
-	group, err := dir.Groups.Insert(&directory.Group{Email: address, Name: name}).Do()
+	group, err := dir.Groups.Insert(&directory.Group{Email: address, Name: name}).Context(ctx).Do()
 	if err != nil {
-		return fmt.Errorf("create disposable group: %w", err)
+		return fmt.Errorf("create disposable group %s: %w", address, err)
 	}
-	defer func() { cleanup(dir, group.Id, address) }()
-	var initial *groupssettings.Groups
-	for attempt := 0; attempt < 30; attempt++ {
-		initial, err = settings.Groups.Get(address).Do()
-		if err == nil {
-			break
+	removed := false
+	addresses := []string{address}
+	if suite == "identity" {
+		addresses = append(addresses, name+"-new@"+domain)
+	}
+	defer func() {
+		if removed {
+			return
 		}
-		time.Sleep(2 * time.Second)
-	}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := probegroup.Delete(cleanupCtx, dir, group.Id, addresses, wait); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("clean up disposable group %q: %w", group.Id, err))
+		}
+	}()
+	initial, err := waitForSettings(ctx, settings, address, wait, false)
 	if err != nil {
 		return fmt.Errorf("settings not readable after creation: %w", err)
 	}
-	if err := encode.Encode(caseResult{Case: "default", Status: 200, Readback: snapshot(initial)}); err != nil {
+	if err := encode.Encode(caseResult{Case: "default", Status: initial.HTTPStatusCode, Readback: snapshot(initial)}); err != nil {
 		return err
 	}
 	type probeCase struct {
@@ -212,6 +232,13 @@ func run(mode, endpoint, domain, output, suite string) error {
 			{name: "archive_false_and_posting_all", body: &groupssettings.Groups{ArchiveOnly: "false", WhoCanPostMessage: "ALL_MEMBERS_CAN_POST"}},
 			{name: "archive_true_and_posting_all", body: &groupssettings.Groups{ArchiveOnly: "true", WhoCanPostMessage: "ALL_MEMBERS_CAN_POST"}},
 		}
+	} else if suite == "archive_transition" {
+		cases = []probeCase{
+			{name: "enter_archive", body: &groupssettings.Groups{ArchiveOnly: "true", WhoCanPostMessage: "NONE_CAN_POST"}},
+			{name: "enable_posting_on_archived_group", body: &groupssettings.Groups{WhoCanPostMessage: "ALL_MEMBERS_CAN_POST"}},
+			{name: "restore_archive", body: &groupssettings.Groups{ArchiveOnly: "true", WhoCanPostMessage: "NONE_CAN_POST"}},
+			{name: "keep_archive_and_enable_posting", body: &groupssettings.Groups{ArchiveOnly: "true", WhoCanPostMessage: "ALL_MEMBERS_CAN_POST"}},
+		}
 	} else if suite == "reply_validation" {
 		cases = []probeCase{
 			{name: "reply_same_domain_unknown", body: &groupssettings.Groups{CustomReplyTo: "floci-gcp-reply-unknown@" + domain}},
@@ -260,24 +287,26 @@ func run(mode, endpoint, domain, output, suite string) error {
 			}
 			cases = append(cases, probeCase{name: "invalid_" + field, body: body})
 		}
-	} else if suite != "core" {
-		return fmt.Errorf("invalid suite %q", suite)
 	}
 	for _, test := range cases {
 		if test.method == "full_update" {
-			test.body, err = settings.Groups.Get(address).Do()
+			test.body, err = settings.Groups.Get(address).Context(ctx).Do()
 			if err != nil {
 				return fmt.Errorf("full update input: %w", err)
 			}
 		}
 		request := snapshot(test.body)
+		var response *groupssettings.Groups
 		var callErr error
 		if test.method == "update" || test.method == "full_update" {
-			_, callErr = settings.Groups.Update(address, test.body).Do()
+			response, callErr = settings.Groups.Update(address, test.body).Context(ctx).Do()
 		} else {
-			_, callErr = settings.Groups.Patch(address, test.body).Do()
+			response, callErr = settings.Groups.Patch(address, test.body).Context(ctx).Do()
 		}
-		result := caseResult{Case: test.name, Request: request, Status: 200}
+		result := caseResult{Case: test.name, Request: request}
+		if response != nil {
+			result.Status = response.HTTPStatusCode
+		}
 		if callErr != nil {
 			var apiErr *googleapi.Error
 			if !errors.As(callErr, &apiErr) {
@@ -292,8 +321,10 @@ func run(mode, endpoint, domain, output, suite string) error {
 		if callErr != nil && wait > 0 {
 			readbackWait = 2 * time.Second
 		}
-		time.Sleep(readbackWait)
-		got, err := settings.Groups.Get(address).Do()
+		if err := probegroup.Wait(ctx, readbackWait); err != nil {
+			return err
+		}
+		got, err := settings.Groups.Get(address).Context(ctx).Do()
 		if err != nil {
 			return fmt.Errorf("%s readback: %w", test.name, err)
 		}
@@ -301,27 +332,36 @@ func run(mode, endpoint, domain, output, suite string) error {
 		if err := encode.Encode(result); err != nil {
 			return err
 		}
+		if suite == "archive_transition" && (test.name == "enter_archive" || test.name == "restore_archive") &&
+			(callErr != nil || got.ArchiveOnly != "true" || got.WhoCanPostMessage != "NONE_CAN_POST") {
+			return fmt.Errorf("%s: could not establish archive mode before testing the transition", test.name)
+		}
 	}
 	if suite == "identity" {
-		return probeIdentity(dir, settings, encode, group.Id, &address, name, domain, wait)
+		return probeIdentity(ctx, dir, settings, encode, group.Id, address, name, domain, wait, &removed)
 	}
 	if suite == "raw" {
 		return probeRaw(ctx, rawClient, rawBase, settings, encode, address, wait)
 	}
 	if suite == "alias" {
-		return probeAlias(dir, settings, encode, group.Id, address, name+"-alias@"+domain, wait)
+		return probeAlias(ctx, dir, settings, encode, group.Id, address, name+"-alias@"+domain, wait)
 	}
 	return nil
 }
 
-func probeAlias(dir *directory.Service, settings *groupssettings.Service, encode *json.Encoder, groupID, address, alias string, wait time.Duration) error {
-	time.Sleep(wait)
+func probeAlias(ctx context.Context, dir *directory.Service, settings *groupssettings.Service, encode *json.Encoder, groupID, address, alias string, wait time.Duration) error {
+	if err := probegroup.Wait(ctx, wait); err != nil {
+		return err
+	}
 	for _, test := range []struct{ name, key, alias string }{
 		{"manual_alias_create_by_id", groupID, alias},
 		{"manual_alias_create_by_email", address, strings.Replace(alias, "-alias@", "-alias2@", 1)},
 	} {
-		_, callErr := dir.Groups.Aliases.Insert(test.key, &directory.Alias{Alias: test.alias}).Do()
-		result := caseResult{Case: test.name, Status: 200}
+		created, callErr := dir.Groups.Aliases.Insert(test.key, &directory.Alias{Alias: test.alias}).Context(ctx).Do()
+		result := caseResult{Case: test.name}
+		if created != nil {
+			result.Status = created.HTTPStatusCode
+		}
 		if callErr != nil {
 			var apiErr *googleapi.Error
 			if !errors.As(callErr, &apiErr) {
@@ -332,8 +372,13 @@ func probeAlias(dir *directory.Service, settings *groupssettings.Service, encode
 				result.Reason = apiErr.Errors[0].Reason
 			}
 		} else {
-			time.Sleep(wait)
-			got, err := settings.Groups.Get(test.alias).Do()
+			if err := probegroup.Wait(ctx, wait); err != nil {
+				return err
+			}
+			got, err := settings.Groups.Get(test.alias).Context(ctx).Do()
+			if err != nil && !isHTTPStatus(err, http.StatusNotFound) {
+				return fmt.Errorf("%s Settings alias readback: %w", test.name, err)
+			}
 			result.Checks = map[string]bool{"settings_alias_resolves": err == nil && got.Email == address}
 		}
 		if err := encode.Encode(result); err != nil {
@@ -375,10 +420,10 @@ func probeRaw(ctx context.Context, client *http.Client, base string, settings *g
 		var payload map[string]any
 		decodeErr := json.NewDecoder(response.Body).Decode(&payload)
 		response.Body.Close()
-		if decodeErr != nil {
-			return fmt.Errorf("raw %s response: %w", test.name, decodeErr)
-		}
 		result := caseResult{Case: test.name, Request: test.body, Status: response.StatusCode}
+		if decodeErr != nil {
+			return errors.Join(fmt.Errorf("raw %s response HTTP %d: %w", test.name, response.StatusCode, decodeErr), encode.Encode(result))
+		}
 		if response.StatusCode >= 400 {
 			if problem, ok := payload["error"].(map[string]any); ok {
 				result.Message, _ = problem["message"].(string)
@@ -397,8 +442,10 @@ func probeRaw(ctx context.Context, client *http.Client, base string, settings *g
 		if response.StatusCode >= 400 && wait > 0 {
 			readbackWait = 2 * time.Second
 		}
-		time.Sleep(readbackWait)
-		got, err := settings.Groups.Get(address).Do()
+		if err := probegroup.Wait(ctx, readbackWait); err != nil {
+			return err
+		}
+		got, err := settings.Groups.Get(address).Context(ctx).Do()
 		if err != nil {
 			return fmt.Errorf("raw %s readback: %w", test.name, err)
 		}
@@ -410,65 +457,69 @@ func probeRaw(ctx context.Context, client *http.Client, base string, settings *g
 	return nil
 }
 
-func probeIdentity(dir *directory.Service, settings *groupssettings.Service, encode *json.Encoder, id string, address *string, name, domain string, wait time.Duration) error {
+func probeIdentity(ctx context.Context, dir *directory.Service, settings *groupssettings.Service, encode *json.Encoder, id, address, name, domain string, wait time.Duration, removed *bool) error {
 	renamed := name + "-renamed"
-	_, err := settings.Groups.Patch(*address, &groupssettings.Groups{Name: renamed}).Do()
+	renamedSettings, err := settings.Groups.Patch(address, &groupssettings.Groups{Name: renamed}).Context(ctx).Do()
 	if err != nil {
 		return fmt.Errorf("settings name rename: %w", err)
 	}
-	time.Sleep(wait)
-	identity, err := dir.Groups.Get(id).Do()
+	if err := probegroup.Wait(ctx, wait); err != nil {
+		return err
+	}
+	identity, err := dir.Groups.Get(id).Context(ctx).Do()
 	if err != nil {
 		return fmt.Errorf("Directory readback after name rename: %w", err)
 	}
-	got, err := settings.Groups.Get(*address).Do()
+	got, err := settings.Groups.Get(address).Context(ctx).Do()
 	if err != nil {
 		return fmt.Errorf("Settings readback after name rename: %w", err)
 	}
-	if err := encode.Encode(caseResult{Case: "settings_name_rename", Status: 200, Readback: snapshot(got), Checks: map[string]bool{"directory_name_matches": identity.Name == renamed, "settings_name_matches": got.Name == renamed}}); err != nil {
+	if err := encode.Encode(caseResult{Case: "settings_name_rename", Status: renamedSettings.HTTPStatusCode, Readback: snapshot(got), Checks: map[string]bool{"directory_name_matches": identity.Name == renamed, "settings_name_matches": got.Name == renamed}}); err != nil {
 		return err
 	}
 	newAddress := name + "-new@" + domain
-	if _, err := dir.Groups.Patch(id, &directory.Group{Email: newAddress}).Do(); err != nil {
+	renamedGroup, err := dir.Groups.Patch(id, &directory.Group{Email: newAddress}).Context(ctx).Do()
+	if err != nil {
 		return fmt.Errorf("Directory email rename: %w", err)
 	}
-	oldAddress := *address
-	*address = newAddress
-	for attempt := 0; attempt < 30; attempt++ {
-		got, err = settings.Groups.Get(newAddress).Do()
-		if err == nil {
-			break
-		}
-		time.Sleep(2 * time.Second)
-	}
+	got, err = waitForSettings(ctx, settings, newAddress, wait, false)
 	if err != nil {
 		return fmt.Errorf("Settings readback after email rename: %w", err)
 	}
-	time.Sleep(wait)
-	identity, err = dir.Groups.Get(id).Do()
+	identity, err = dir.Groups.Get(id).Context(ctx).Do()
 	if err != nil {
 		return fmt.Errorf("Directory readback after email rename: %w", err)
 	}
-	oldSettings, oldErr := settings.Groups.Get(oldAddress).Do()
-	oldDirectory, oldDirectoryErr := dir.Groups.Get(oldAddress).Do()
-	if err := encode.Encode(caseResult{Case: "directory_email_rename", Status: 200, Readback: snapshot(got), Checks: map[string]bool{
+	oldSettings, oldErr := settings.Groups.Get(address).Context(ctx).Do()
+	if oldErr != nil && !isHTTPStatus(oldErr, http.StatusNotFound) {
+		return fmt.Errorf("Settings readback by old email: %w", oldErr)
+	}
+	oldDirectory, oldDirectoryErr := dir.Groups.Get(address).Context(ctx).Do()
+	if oldDirectoryErr != nil && !isHTTPStatus(oldDirectoryErr, http.StatusNotFound) {
+		return fmt.Errorf("Directory readback by old email: %w", oldDirectoryErr)
+	}
+	if err := encode.Encode(caseResult{Case: "directory_email_rename", Status: renamedGroup.HTTPStatusCode, Readback: snapshot(got), Checks: map[string]bool{
 		"directory_email_matches":    identity.Email == newAddress,
 		"settings_email_matches":     got.Email == newAddress,
 		"old_settings_resolves":      oldErr == nil,
 		"old_settings_points_to_new": oldErr == nil && oldSettings.Email == newAddress,
 		"old_directory_resolves":     oldDirectoryErr == nil && oldDirectory.Email == newAddress,
-		"old_email_listed_alias":     slices.Contains(identity.Aliases, oldAddress),
+		"old_email_listed_alias":     slices.Contains(identity.Aliases, address),
 	}}); err != nil {
 		return err
 	}
 	if !strings.HasPrefix(identity.Name, "floci-gcp-") || identity.Email != newAddress || identity.Id != id {
 		return errors.New("refusing to delete group with unexpected identity")
 	}
-	if err := dir.Groups.Delete(id).Do(); err != nil {
+	if err := dir.Groups.Delete(id).Context(ctx).Do(); err != nil {
 		return fmt.Errorf("delete disposable group: %w", err)
 	}
-	_, err = settings.Groups.Get(newAddress).Do()
-	result := caseResult{Case: "settings_after_delete", Status: 200, Checks: map[string]bool{"group_deleted": isHTTPStatus(err, 404)}}
+	*removed = true
+	_, err = waitForSettings(ctx, settings, newAddress, wait, true)
+	if err != nil && !isHTTPStatus(err, http.StatusNotFound) {
+		return fmt.Errorf("Settings readback after deletion: %w", err)
+	}
+	result := caseResult{Case: "settings_after_delete", Checks: map[string]bool{"group_deleted": isHTTPStatus(err, 404)}}
 	if apiErr := (*googleapi.Error)(nil); errors.As(err, &apiErr) {
 		result.Status, result.Message = apiErr.Code, apiErr.Message
 		if len(apiErr.Errors) > 0 {
@@ -476,6 +527,30 @@ func probeIdentity(dir *directory.Service, settings *groupssettings.Service, enc
 		}
 	}
 	return encode.Encode(result)
+}
+
+// Poll propagation only for disappearance or recognized transient responses.
+func waitForSettings(ctx context.Context, settings *groupssettings.Service, address string, wait time.Duration, deleted bool) (*groupssettings.Groups, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for {
+		value, err := settings.Groups.Get(address).Context(ctx).Do()
+		missing := isHTTPStatus(err, http.StatusNotFound)
+		if deleted && missing || !deleted && err == nil {
+			return value, err
+		}
+		var status *googleapi.Error
+		transient := errors.As(err, &status) && (status.Code == http.StatusTooManyRequests || status.Code >= 500)
+		if err != nil && !missing && !transient {
+			return nil, err
+		}
+		if wait == 0 {
+			return nil, fmt.Errorf("Settings readback did not converge for %s (last result: %v)", address, err)
+		}
+		if err := probegroup.Wait(ctx, 2*time.Second); err != nil {
+			return nil, fmt.Errorf("Settings readback did not converge for %s: %w", address, err)
+		}
+	}
 }
 
 func isHTTPStatus(err error, status int) bool {
@@ -507,21 +582,4 @@ func snapshot(value *groupssettings.Groups) map[string]any {
 		fields["customReplyTo"] = "<unknown-in-domain>"
 	}
 	return fields
-}
-
-func cleanup(dir *directory.Service, id, address string) {
-	for attempt := 0; attempt < 30; attempt++ {
-		group, err := dir.Groups.Get(id).Do()
-		if isHTTPStatus(err, 404) {
-			return
-		}
-		if err == nil && group.Id == id && group.Email == address && strings.HasPrefix(group.Name, "floci-gcp-") {
-			if err := dir.Groups.Delete(id).Do(); err != nil {
-				fmt.Fprintln(os.Stderr, "disposable group cleanup failed:", err)
-			}
-			return
-		}
-		time.Sleep(2 * time.Second)
-	}
-	fmt.Fprintln(os.Stderr, "disposable group cleanup skipped: identity could not be verified", address)
 }

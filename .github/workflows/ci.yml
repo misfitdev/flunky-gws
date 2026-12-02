@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || github.event_name == 'workflow_dispatch' && 'manual' || 'continuous' }}
   cancel-in-progress: true
 
 jobs:
@@ -33,11 +33,13 @@ jobs:
           cache: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-linux-x64-${{ hashFiles('go.mod', 'go.sum') }}
-          restore-keys: go-linux-x64-
+          path: ~/go/pkg/mod
+          key: go-linux-x64-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
+          restore-keys: go-linux-x64-build-
       - name: Check formatting
         run: |
           unformatted="$(gofmt -l cmd internal)"
@@ -54,6 +56,7 @@ jobs:
           go vet ./...
           go build ./...
       - name: Test with race detector and coverage
+        shell: bash
         run: |
           go test -race -count=1 -coverprofile="$RUNNER_TEMP/coverage.out" ./...
           go tool cover -func="$RUNNER_TEMP/coverage.out" | tail -n 1
@@ -66,10 +69,13 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push'
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-linux-x64-${{ hashFiles('go.mod', 'go.sum') }}
+          path: ~/go/pkg/mod
+          key: go-linux-x64-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
 
   sdk:
     name: Official Go client / ${{ matrix.suite }}
@@ -89,6 +95,7 @@ jobs:
           - suite: reports-and-watches
             package: ./internal/server
             pattern: '^(TestOfficialReports|TestOfficialDirectoryUserAndAliasWatches|TestReports)'
+            required: '^TestOfficialReports,^TestOfficialDirectoryUserAndAliasWatches$'
           - suite: data-transfer
             package: ./internal/server
             pattern: '^TestOfficialDataTransfer'
@@ -104,6 +111,7 @@ jobs:
           - suite: recorded-live-contracts
             package: ./cmd/...
             pattern: '^TestOfficial.*RecordedLive'
+            required: '^TestOfficialDirectoryRecordedLive,^TestOfficialGroupsSettingsRecordedLive,^TestOfficialCloudIdentityRecordedLive'
           - suite: dwd
             package: ./internal/server
             pattern: '^TestDWD'
@@ -123,16 +131,25 @@ jobs:
           cache: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-linux-x64-${{ hashFiles('go.mod', 'go.sum') }}
-          restore-keys: go-linux-x64-
+          path: ~/go/pkg/mod
+          key: go-linux-x64-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
+          restore-keys: go-linux-x64-build-
       - name: Run official-client suite
         env:
           TEST_PACKAGE: ${{ matrix.package }}
           TEST_PATTERN: ${{ matrix.pattern }}
-        run: go test -count=1 -v "$TEST_PACKAGE" -run "$TEST_PATTERN"
+          REQUIRED_PATTERNS: ${{ matrix.required || matrix.pattern }}
+        shell: bash
+        run: |
+          go test -count=1 -json "$TEST_PACKAGE" -run "$TEST_PATTERN" | tee "$RUNNER_TEMP/sdk-suite.jsonl"
+          jq -e -s --arg patterns "$REQUIRED_PATTERNS" '
+            [.[] | select(.Action == "pass" and .Test != null) | .Test] as $passed |
+            all($patterns | split(",")[]; . as $pattern | any($passed[]; test($pattern)))
+          ' "$RUNNER_TEMP/sdk-suite.jsonl" >/dev/null
 
   portable:
     name: Go tests / ${{ matrix.os }}
@@ -151,8 +168,33 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Locate Go caches
+        id: go-cache
+        shell: bash
+        run: |
+          echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: go-${{ matrix.os }}-${{ runner.arch }}-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: go-${{ matrix.os }}-${{ runner.arch }}-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
+          restore-keys: go-${{ matrix.os }}-${{ runner.arch }}-build-
       - name: Test
         run: go test -count=1 ./...
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: go-${{ matrix.os }}-${{ runner.arch }}-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: go-${{ matrix.os }}-${{ runner.arch }}-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
 
   security:
     name: Dependency and workflow security
@@ -166,6 +208,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-linux-x64-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
+          restore-keys: go-linux-x64-build-
       - name: Check workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Check reachable Go vulnerabilities
@@ -184,6 +235,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-linux-x64-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
+          restore-keys: go-linux-x64-build-
       - name: Build and start standalone emulator
         run: docker compose up -d --build --wait --wait-timeout 120
       - name: Check in-container health and hardening
@@ -244,6 +304,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-linux-x64-modules-${{ hashFiles('go.mod', 'go.sum') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
+          restore-keys: go-linux-x64-build-
       - name: Install Chromium for the browser gate
         run: |
           python3 -m venv "$RUNNER_TEMP/oidc-browser"
@@ -273,11 +342,12 @@ jobs:
             echo "::error::PR title must use Conventional Commits"
             exit 1
           fi
+          messages="$(git log --no-merges --format=%s "$BASE_SHA..$HEAD_SHA")"
           failed=0
           while IFS= read -r message; do
             if ! [[ "$message" =~ $pattern ]]; then
               echo "::error::Nonconforming commit message: $message"
               failed=1
             fi
-          done < <(git log --no-merges --format=%s "$BASE_SHA..$HEAD_SHA")
+          done <<< "$messages"
           exit "$failed"

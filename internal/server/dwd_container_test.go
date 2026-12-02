@@ -24,6 +24,7 @@ func TestDWDStandaloneContainer(t *testing.T) {
 	}
 	d := dwdServer{
 		t: t, base: os.Getenv("FLOCI_GWS_DWD_TEST_ENDPOINT"), control: os.Getenv("FLOCI_GWS_DWD_TEST_CONTROL"),
+		audience: os.Getenv("FLOCI_GWS_DWD_TEST_AUDIENCE"),
 	}
 	endpoint, err := url.Parse(d.base)
 	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" ||

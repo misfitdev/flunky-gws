@@ -8,6 +8,26 @@ fi
 
 stack="$1"
 shift
+# Check only Compose global arguments. For example, run -p publishes a port.
+global_value=0
+for arg in "$@"; do
+  if (( global_value )); then
+    global_value=0
+    continue
+  fi
+  case "$arg" in
+    -p|-p?*|--project-name|--project-name=*)
+      echo "use FLOCI_DEV_PROJECT to set a project name prefix" >&2
+      exit 2
+      ;;
+    -f|--file|--profile|--env-file|--project-directory|--parallel|--ansi|--progress)
+      global_value=1
+      ;;
+    -*) ;;
+    *) break ;;
+  esac
+done
+
 persistence="${FLOCI_DEV_PERSISTENCE:-on}"
 case "$persistence" in
   on|off) ;;
@@ -35,5 +55,17 @@ case "$stack" in
   *) echo "stack must be dev or joint" >&2; exit 2 ;;
 esac
 
-cd "$(dirname "$0")/.."
-exec docker compose -p "${FLOCI_DEV_PROJECT:-$project}" "${files[@]}" "$@"
+CDPATH= cd -- "$(dirname "$0")/.."
+checkout_key="$(pwd -P | cksum)"
+project="${project}-${checkout_key%% *}"
+if [[ -n "${FLOCI_DEV_PROJECT:-}" ]]; then
+  if [[ ! "$FLOCI_DEV_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    echo "FLOCI_DEV_PROJECT must be a valid Compose project name prefix" >&2
+    exit 2
+  fi
+  project="$FLOCI_DEV_PROJECT-$project"
+fi
+export FLOCI_GWS_IMAGE="${FLOCI_GWS_IMAGE:-$project/floci-gws:dev}"
+export FLOCI_GWS_E2E_IMAGE="${FLOCI_GWS_E2E_IMAGE:-$project/workspace-e2e:dev}"
+export FLOCI_GWS_SMOKE_IMAGE="${FLOCI_GWS_SMOKE_IMAGE:-$project/standalone-smoke:dev}"
+exec docker compose -p "$project" "${files[@]}" "$@"

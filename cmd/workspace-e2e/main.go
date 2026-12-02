@@ -12,12 +12,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -86,7 +89,9 @@ func run() error {
 	if len(os.Args) != 2 {
 		return errors.New("usage: workspace-e2e seed|verify|queue|replay|finish|oidc-lookup|oidc-browser")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signalCtx, 90*time.Second)
 	defer cancel()
 	s, err := connect(ctx)
 	if err != nil {
@@ -132,6 +137,10 @@ func connect(ctx context.Context) (*scenario, error) {
 		return nil, err
 	}
 	cfg := jwt.Config{Email: "e2e@e2e-project.iam.gserviceaccount.com", PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), Scopes: []string{directory.AdminDirectoryGroupScope}, TokenURL: gcp + "token"}
+	credentialHTTP := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, credentialHTTP)
 	src := cfg.TokenSource(ctx)
 	token, err := src.Token()
 	if err != nil {
@@ -141,7 +150,7 @@ func connect(ctx context.Context) (*scenario, error) {
 		return nil, errors.New("unexpected local token response")
 	}
 	observer := &observed{base: http.DefaultTransport, token: token.AccessToken}
-	client := &http.Client{Timeout: 10 * time.Second, Transport: &oauth2.Transport{Source: src, Base: observer}}
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: credentialHTTP.CheckRedirect, Transport: &oauth2.Transport{Source: src, Base: observer}}
 	opts := []option.ClientOption{option.WithEndpoint(base), option.WithHTTPClient(client)}
 	s := &scenario{ctx: ctx, base: base, http: client, observed: observer}
 	if s.dir, err = directory.NewService(ctx, opts...); err != nil {
@@ -239,10 +248,15 @@ func code(err error, want int) error {
 	}
 	return nil
 }
-func callback() (chan notice, *http.Server, <-chan error) {
+func callback() (chan notice, *http.Server, <-chan error, error) {
+	listener, err := net.Listen("tcp", ":8099")
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("bind callback: %w", err)
+	}
 	messages := make(chan notice, 16)
 	done := make(chan error, 1)
-	server := &http.Server{Addr: ":8099", ReadHeaderTimeout: 3 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
 			http.Error(w, "invalid body", 400)
@@ -254,9 +268,10 @@ func callback() (chan notice, *http.Server, <-chan error) {
 		default:
 			http.Error(w, "receiver full", 503)
 		}
-	})}
-	go func() { done <- server.ListenAndServe() }()
-	return messages, server, done
+	})
+	server := &http.Server{ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, Handler: mux}
+	go func() { done <- server.Serve(listener) }()
+	return messages, server, done, nil
 }
 func (s *scenario) wait(messages <-chan notice, done <-chan error, event, number, email string) error {
 	select {
@@ -278,11 +293,11 @@ func (s *scenario) wait(messages <-chan notice, done <-chan error, event, number
 		if err := json.Unmarshal(n.Body, &activity); err != nil {
 			return err
 		}
-		if activity.Kind != "admin#reports#activity" || len(activity.Events) != 1 || activity.Events[0].Name != event {
+		if activity.Kind != "admin#reports#activity" || len(activity.Events) != 1 || activity.Events[0] == nil || activity.Events[0].Name != event {
 			return errors.New("incorrect activity payload")
 		}
 		for _, p := range activity.Events[0].Parameters {
-			if p.Name == "GROUP_EMAIL" && p.Value == email {
+			if p != nil && p.Name == "GROUP_EMAIL" && p.Value == email {
 				return nil
 			}
 		}
@@ -290,10 +305,11 @@ func (s *scenario) wait(messages <-chan notice, done <-chan error, event, number
 	}
 }
 func (s *scenario) seed() error {
-	messages, server, done := callback()
+	messages, server, done, err := callback()
+	if err != nil {
+		return err
+	}
 	defer server.Close()
-	// Registration can retry until the server has started; the SDK call also
-	// establishes that the emulator can resolve this application's network alias.
 	ch, err := s.rep.Activities.Watch("all", "admin", &reports.Channel{Id: channelID, Type: "web_hook", Address: "http://workspace-e2e:8099/hook", Token: channelToken, Payload: true}).EventName("CREATE_GROUP").Context(s.ctx).Do()
 	if err != nil {
 		return err
@@ -421,7 +437,10 @@ func (s *scenario) verify(replay bool) error {
 		return fmt.Errorf("restart snapshot: %w", err)
 	}
 	if replay {
-		messages, server, done := callback()
+		messages, server, done, err := callback()
+		if err != nil {
+			return err
+		}
 		defer server.Close()
 		if err = s.wait(messages, done, "CREATE_GROUP", "3", replayEmail); err != nil {
 			return fmt.Errorf("replay: %w", err)
@@ -466,15 +485,8 @@ func (s *scenario) verify(replay bool) error {
 	}
 	// Exercise a fresh GCP SDK request after each restart. Queue durability
 	// of the independent GCP emulator is outside Workspace acceptance.
-	if _, err = s.ps.Projects.Topics.Publish("projects/e2e-project/topics/e2e-events", &pubsub.PublishRequest{Messages: []*pubsub.PubsubMessage{{Data: "ZTJl"}}}).Context(s.ctx).Do(); err != nil {
-		return err
-	}
-	pulled, err := s.ps.Projects.Subscriptions.Pull("projects/e2e-project/subscriptions/e2e-events", &pubsub.PullRequest{MaxMessages: 1, ReturnImmediately: true}).Context(s.ctx).Do()
-	if err != nil || len(pulled.ReceivedMessages) != 1 || pulled.ReceivedMessages[0].Message.Data != "ZTJl" {
-		return fmt.Errorf("GCP SDK readback: %#v %v", pulled, err)
-	}
-	_, err = s.ps.Projects.Subscriptions.Acknowledge("projects/e2e-project/subscriptions/e2e-events", &pubsub.AcknowledgeRequest{AckIds: []string{pulled.ReceivedMessages[0].AckId}}).Context(s.ctx).Do()
-	return err
+	return s.publishAndVerify(s.ctx, "projects/e2e-project/topics/e2e-events",
+		"projects/e2e-project/subscriptions/e2e-events", "ZTJl")
 }
 func (s *scenario) queue() error {
 	if _, err := s.dir.Groups.Insert(&directory.Group{Email: replayEmail, Name: "E2E Replay"}).Context(s.ctx).Do(); err != nil {

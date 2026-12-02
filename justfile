@@ -6,13 +6,12 @@ default:
 # Start standalone floci-gws (persistent by default)
 dev:
     bash scripts/dev-compose dev up -d --build --wait --wait-timeout 90 floci-gws
-    @echo "Workspace: http://127.0.0.1:4590"
+    @workspace=$(bash scripts/dev-compose dev port floci-gws 4590) && test -n "$workspace" && printf 'Workspace: http://%s\n' "$workspace"
 
 # Start floci-gws and floci-gcp (persistent by default)
 joint:
     bash scripts/dev-compose joint up -d --build --wait --wait-timeout 90 floci-gws floci-gcp
-    @echo "Workspace: http://127.0.0.1:${FLOCI_GWS_DEV_PORT:-4590}"
-    @echo "GCP:       http://127.0.0.1:${FLOCI_GCP_DEV_PORT:-4588}"
+    @workspace=$(bash scripts/dev-compose joint port floci-gws 4590) && gcp=$(bash scripts/dev-compose joint port floci-gcp 4588) && test -n "$workspace" && test -n "$gcp" && printf 'Workspace: http://%s\nGCP:       http://%s\n' "$workspace" "$gcp"
 
 # Stop the selected standalone mode without deleting persistent volumes
 dev-stop:

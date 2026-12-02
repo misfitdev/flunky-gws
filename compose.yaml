@@ -3,7 +3,7 @@ services:
     build:
       context: .
       target: runtime
-    image: floci-gws:local
+    image: ${FLOCI_GWS_IMAGE:-floci-gws:local}
     environment:
       FLOCI_GWS_AUTH_MODE: ${FLOCI_GWS_AUTH_MODE:-local}
       FLOCI_GWS_DWD_TOKEN_URL: ${FLOCI_GWS_DWD_TOKEN_URL:-}
@@ -29,7 +29,7 @@ services:
     build:
       context: .
       target: smoke
-    image: floci-gws-smoke:local
+    image: ${FLOCI_GWS_SMOKE_IMAGE:-floci-gws-smoke:local}
     environment:
       FLOCI_GWS_ENDPOINT: http://floci-gws:4590/
       FLOCI_GWS_DOMAIN: example.test

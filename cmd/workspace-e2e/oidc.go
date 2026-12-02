@@ -23,8 +23,6 @@ import (
 	"google.golang.org/api/pubsub/v1"
 )
 
-const browserEmail = "oidc-browser@example.test"
-
 type relyingParty struct {
 	provider *oidc.Provider
 	config   oauth2.Config
@@ -133,6 +131,14 @@ func (s *scenario) oidcLookup() error {
 	if res.StatusCode != http.StatusSeeOther || err != nil {
 		return fmt.Errorf("authorize login hint: %s", res.Status)
 	}
+	callback, err := url.Parse(rp.config.RedirectURL)
+	if err != nil {
+		return err
+	}
+	if location.Scheme != callback.Scheme || location.Host != callback.Host || location.EscapedPath() != callback.EscapedPath() ||
+		location.User != nil || location.Fragment != "" {
+		return errors.New("authorization redirect did not match the registered callback")
+	}
 	id, err := rp.exchange(s.ctx, location.Query(), flow)
 	if err != nil {
 		return err
@@ -156,7 +162,8 @@ var browserHome = template.Must(template.New("home").Parse(`<!doctype html>
 {{if .}}<p>Signed in as {{.}}</p><form method="post" action="/publish"><button>Verify Pub/Sub</button></form>
 {{else}}<a href="/login">Sign in with Google</a>{{end}}</main></html>`))
 
-func (s *scenario) oidcBrowser() error {
+func (s *scenario) oidcBrowser() (runErr error) {
+	browserEmail := "oidc-browser-" + strings.ToLower(rand.Text()) + "@example.test"
 	user, err := s.dir.Users.Insert(&directory.User{
 		PrimaryEmail: browserEmail, Password: "test-only-password",
 		Name: &directory.UserName{GivenName: "Browser", FamilyName: "E2E"},
@@ -164,6 +171,13 @@ func (s *scenario) oidcBrowser() error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := s.dir.Users.Delete(user.Id).Context(ctx).Do(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("remove browser fixture user: %w", err))
+		}
+	}()
 	address := "127.0.0.1:0"
 	origin := os.Getenv("FLOCI_GWS_OIDC_E2E_ORIGIN")
 	if origin != "" {
@@ -219,7 +233,9 @@ func (s *scenario) oidcBrowser() error {
 			return
 		}
 		cookie(w, "oidc_e2e_flow", "", -1)
-		id, err := rp.exchange(r.Context(), r.URL.Query(), loginFlow{parts[0], parts[1], parts[2]})
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		id, err := rp.exchange(ctx, r.URL.Query(), loginFlow{parts[0], parts[1], parts[2]})
 		if err != nil || id.Subject != user.Id {
 			fmt.Fprintln(os.Stderr, "OIDC callback verification failed:", err)
 			http.Error(w, "Could not verify sign-in", http.StatusBadRequest)
@@ -233,24 +249,36 @@ func (s *scenario) oidcBrowser() error {
 			http.Error(w, "Sign in first", http.StatusUnauthorized)
 			return
 		}
-		if err := s.publishAndRead(r.Context()); err != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		if err := s.publishAndRead(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "Pub/Sub round trip:", err)
 			http.Error(w, "Pub/Sub verification failed", http.StatusBadGateway)
 			return
 		}
 		fmt.Fprintln(w, "Pub/Sub round trip passed")
 	})
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second}
-	stop := context.AfterFunc(s.ctx, func() { _ = server.Close() })
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return s.ctx }}
+	drained := make(chan error, 1)
+	stop := context.AfterFunc(s.ctx, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		err := server.Shutdown(ctx)
+		if err != nil {
+			err = errors.Join(err, server.Close())
+		}
+		drained <- err
+	})
 	defer stop()
-	fmt.Println(origin)
+	fmt.Println(origin, browserEmail)
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	return nil
+	return <-drained
 }
 
-func (s *scenario) publishAndRead(ctx context.Context) error {
+func (s *scenario) publishAndRead(ctx context.Context) (runErr error) {
 	suffix := strings.ToLower(rand.Text())
 	topic := "projects/e2e-project/topics/oidc-" + suffix
 	subscription := "projects/e2e-project/subscriptions/oidc-" + suffix
@@ -258,21 +286,63 @@ func (s *scenario) publishAndRead(ctx context.Context) error {
 	if _, err := s.ps.Projects.Topics.Create(topic, &pubsub.Topic{}).Context(ctx).Do(); err != nil {
 		return err
 	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := s.ps.Projects.Topics.Delete(topic).Context(cleanupCtx).Do(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("delete Pub/Sub fixture topic: %w", err))
+		}
+	}()
 	if _, err := s.ps.Projects.Subscriptions.Create(subscription, &pubsub.Subscription{Topic: topic, AckDeadlineSeconds: 10}).Context(ctx).Do(); err != nil {
 		return err
 	}
-	if _, err := s.ps.Projects.Topics.Publish(topic, &pubsub.PublishRequest{Messages: []*pubsub.PubsubMessage{{Data: message}}}).Context(ctx).Do(); err != nil {
-		return err
-	}
-	pulled, err := s.ps.Projects.Subscriptions.Pull(subscription, &pubsub.PullRequest{MaxMessages: 1}).Context(ctx).Do()
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := s.ps.Projects.Subscriptions.Delete(subscription).Context(cleanupCtx).Do(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("delete Pub/Sub fixture subscription: %w", err))
+		}
+	}()
+	return s.publishAndVerify(ctx, topic, subscription, message)
+}
+
+func (s *scenario) publishAndVerify(ctx context.Context, topic, subscription, message string) error {
+	published, err := s.ps.Projects.Topics.Publish(topic, &pubsub.PublishRequest{
+		Messages: []*pubsub.PubsubMessage{{Data: message}},
+	}).Context(ctx).Do()
 	if err != nil {
 		return err
 	}
-	if len(pulled.ReceivedMessages) != 1 || pulled.ReceivedMessages[0].Message.Data != message {
-		return errors.New("published message was not read back")
+	if len(published.MessageIds) != 1 || published.MessageIds[0] == "" {
+		return errors.New("publish did not return one message ID")
 	}
-	_, err = s.ps.Projects.Subscriptions.Acknowledge(subscription, &pubsub.AcknowledgeRequest{
-		AckIds: []string{pulled.ReceivedMessages[0].AckId},
-	}).Context(ctx).Do()
-	return err
+	id := published.MessageIds[0]
+	for {
+		pulled, err := s.ps.Projects.Subscriptions.Pull(subscription, &pubsub.PullRequest{
+			MaxMessages: 1, ReturnImmediately: true,
+		}).Context(ctx).Do()
+		if err != nil {
+			return err
+		}
+		for _, received := range pulled.ReceivedMessages {
+			if received == nil || received.Message == nil {
+				return errors.New("pull returned an incomplete message")
+			}
+			if received.Message.MessageId != id {
+				continue
+			}
+			if received.Message.Data != message || received.AckId == "" {
+				return fmt.Errorf("incorrect readback for published message %s", id)
+			}
+			_, err := s.ps.Projects.Subscriptions.Acknowledge(subscription, &pubsub.AcknowledgeRequest{
+				AckIds: []string{received.AckId},
+			}).Context(ctx).Do()
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("published message %s was not read back: %w", id, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

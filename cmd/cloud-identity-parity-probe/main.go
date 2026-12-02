@@ -13,8 +13,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/misfitdev/floci-gws/internal/probegroup"
 
 	"golang.org/x/oauth2"
 	directory "google.golang.org/api/admin/directory/v1"
@@ -50,6 +54,7 @@ type capture struct {
 }
 
 func (t *capture) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.last = trace{}
 	if t.config.mode == "live" && (r.URL.Scheme != "https" || r.URL.Host != "cloudidentity.googleapis.com") {
 		return nil, errors.New("live probe refused a non-Cloud-Identity endpoint")
 	}
@@ -130,6 +135,10 @@ func (t *capture) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	query := r.URL.Query()
+	delete(query, "alt")
+	delete(query, "prettyPrint")
+	t.last = trace{Request: wire{r.Method, r.URL.Path, query, body}, Status: response.StatusCode}
 	data, err := io.ReadAll(response.Body)
 	response.Body.Close()
 	if err != nil {
@@ -142,11 +151,10 @@ func (t *capture) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
-	query := r.URL.Query()
-	delete(query, "alt")
-	delete(query, "prettyPrint")
-	t.last = trace{Request: wire{r.Method, r.URL.Path, query, body}, Status: response.StatusCode, Response: value}
-	if before != nil && response.StatusCode >= 400 {
+	t.last.Response = value
+	object, _ := value.(map[string]any)
+	terminalRejection := object["done"] == true && object["error"] != nil
+	if before != nil && (response.StatusCode >= 400 || terminalRejection) {
 		after, err := t.state(r.Context())
 		if err != nil {
 			return nil, err
@@ -191,7 +199,9 @@ func main() {
 }
 
 func run(c configuration) (runErr error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signalCtx, 12*time.Minute)
 	defer cancel()
 	if c.mode != "local" && c.mode != "live" {
 		return errors.New("mode must be local or live")
@@ -227,7 +237,7 @@ func run(c configuration) (runErr error) {
 		if err != nil {
 			return err
 		}
-		defer file.Close()
+		defer func() { runErr = errors.Join(runErr, file.Close()) }()
 		writer = file
 	}
 	encoder := json.NewEncoder(writer)
@@ -246,29 +256,55 @@ func run(c configuration) (runErr error) {
 		for i := len(groups) - 1; i >= 0; i-- {
 			group := groups[i]
 			var cleanupErr error
+			deleteUncertain := false
 			for attempt := 0; attempt < 20; attempt++ {
 				if group.Name == "" {
 					lookup, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
 					if err != nil {
 						cleanupErr = err
-						time.Sleep(2 * time.Second)
+						if err := probegroup.Wait(cleanupCtx, 2*time.Second); err != nil {
+							cleanupErr = errors.Join(cleanupErr, err)
+							break
+						}
 						continue
 					}
 					group.Name = lookup.Name
 					transport.allowed[group.Name] = group.GroupKey.Id
 				}
 				current, err := api.Groups.Get(group.Name).Context(cleanupCtx).Do()
+				if deleteUncertain && cloudIdentityAbsent(err, "Error(2017):", group.Name) {
+					_, lookupErr := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
+					if !cloudIdentityAbsent(lookupErr, "Error(2028):", group.GroupKey.Id) {
+						cleanupErr = fmt.Errorf("cannot confirm deletion by email %s: %v", group.GroupKey.Id, lookupErr)
+						if err := probegroup.Wait(cleanupCtx, time.Second); err != nil {
+							cleanupErr = errors.Join(cleanupErr, err)
+							break
+						}
+						continue
+					}
+					cleanupErr = nil
+					if postCleanup != nil {
+						runErr = errors.Join(runErr, postCleanup(group))
+					}
+					break
+				}
 				if err != nil {
 					cleanupErr = err
-					time.Sleep(time.Second)
+					if err := probegroup.Wait(cleanupCtx, time.Second); err != nil {
+						cleanupErr = errors.Join(cleanupErr, err)
+						break
+					}
 					continue
 				}
-				if current.GroupKey == nil || !strings.HasPrefix(current.GroupKey.Id, c.prefix+"-") || !strings.HasPrefix(current.DisplayName, c.prefix+"-") {
-					cleanupErr = errors.New("cleanup prefix guard refused")
+				if current.Name != group.Name || current.GroupKey == nil || current.GroupKey.Id != group.GroupKey.Id ||
+					!strings.HasPrefix(current.DisplayName, c.prefix+"-") {
+					cleanupErr = errors.New("cleanup identity guard refused")
 					break
 				}
 				if c.mode == "live" {
 					op, err := api.Groups.Delete(group.Name).Context(cleanupCtx).Do()
+					var status *googleapi.Error
+					deleteUncertain = deleteUncertain || err != nil && (!errors.As(err, &status) || status.Code >= 500) || op != nil && !op.Done
 					if err == nil {
 						_, err = completed(op)
 					}
@@ -283,7 +319,10 @@ func run(c configuration) (runErr error) {
 					fmt.Fprintln(os.Stderr, "deleted disposable", strings.TrimPrefix(group.Name, "groups/"))
 					break
 				}
-				time.Sleep(2 * time.Second)
+				if err := probegroup.Wait(cleanupCtx, 2*time.Second); err != nil {
+					cleanupErr = errors.Join(cleanupErr, err)
+					break
+				}
 			}
 			if cleanupErr != nil {
 				runErr = errors.Join(runErr, fmt.Errorf("cleanup %s: %w", group.Name, cleanupErr))
@@ -296,13 +335,13 @@ func run(c configuration) (runErr error) {
 		if c.mode == "live" {
 			op, err := api.Groups.Create(&ci.Group{Parent: "customers/" + c.customer, GroupKey: &ci.EntityKey{Id: email}, DisplayName: c.prefix + "-" + label, Description: "Original", Labels: map[string]string{discussion: ""}}).InitialGroupConfig("EMPTY").Context(ctx).Do()
 			if err != nil {
-				return fmt.Errorf("create disposable %s: %w", label, err)
+				return fmt.Errorf("create disposable %s (%s): %w", label, email, err)
+			}
+			if _, err = completed(op); err != nil {
+				return fmt.Errorf("create disposable %s: %w", email, err)
 			}
 			group = &ci.Group{GroupKey: &ci.EntityKey{Id: email}}
 			groups = append(groups, group)
-			if _, err = completed(op); err != nil {
-				return err
-			}
 			// Creation can complete before the email lookup index converges.
 			// Retry only this uniquely created fixture, never arbitrary resources.
 			var lookup *ci.LookupGroupNameResponse
@@ -393,35 +432,47 @@ func run(c configuration) (runErr error) {
 			return fmt.Errorf("%s did not receive an HTTP response: %w", name, err)
 		}
 		var ae *googleapi.Error
-		if err != nil && !errors.As(err, &ae) {
-			return fmt.Errorf("%s: %w", name, err)
+		if errors.As(err, &ae) && err == ae {
+			err = nil // The HTTP error is itself the recorded result.
 		}
 		data, marshalErr := json.Marshal(item)
 		if marshalErr != nil {
 			return marshalErr
 		}
 		var value any
-		if err := json.Unmarshal(data, &value); err != nil {
-			return err
+		if decodeErr := json.Unmarshal(data, &value); decodeErr != nil {
+			return errors.Join(err, decodeErr)
 		}
-		return encoder.Encode(normalize(value))
+		return errors.Join(err, encoder.Encode(normalize(value)))
+	}
+	recordOperation := func(name string, requireRejection bool, call func() (*ci.Operation, error)) error {
+		return record(name, func() error {
+			op, err := call()
+			if err != nil {
+				if requireRejection {
+					var status *googleapi.Error
+					if !errors.As(err, &status) || status.Code != http.StatusBadRequest {
+						return fmt.Errorf("unexpected error for %s: %w", name, err)
+					}
+				}
+				return err
+			}
+			if op == nil || !op.Done {
+				return fmt.Errorf("%s did not return a terminal Cloud Identity operation", name)
+			}
+			transport.last.Terminal = op
+			if requireRejection && op.Error == nil {
+				return fmt.Errorf("%s unexpectedly succeeded", name)
+			}
+			return nil
+		})
 	}
 	get := func(name, key string) error {
 		return record(name, func() error { _, e := api.Groups.Get(key).Context(ctx).Do(); return e })
 	}
 	patch := func(name, target, mask string, body *ci.Group) error {
-		return record(name, func() error {
-			op, e := api.Groups.Patch(target, body).UpdateMask(mask).Context(ctx).Do()
-			initial := transport.last
-			if e == nil {
-				terminal, err := completed(op)
-				e = err
-				if e == nil {
-					initial.Terminal = terminal
-				}
-			}
-			transport.last = initial
-			return e
+		return recordOperation(name, false, func() (*ci.Operation, error) {
+			return api.Groups.Patch(target, body).UpdateMask(mask).Context(ctx).Do()
 		})
 	}
 	parent, child, regular := groups[0], groups[1], groups[2]
@@ -432,20 +483,18 @@ func run(c configuration) (runErr error) {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := record("get.deleted", func() error {
-			for attempt := 0; attempt < 12; attempt++ {
+			return waitForDeletedGroup(cleanupCtx, "Error(2017):", group.Name, func() error {
 				_, err := api.Groups.Get(group.Name).Context(cleanupCtx).Do()
-				if err != nil {
-					return err
-				}
-				time.Sleep(time.Second)
-			}
-			return errors.New("deleted group remained readable")
+				return err
+			})
 		}); err != nil {
 			return err
 		}
 		return record("lookup.deleted", func() error {
-			_, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
-			return err
+			return waitForDeletedGroup(cleanupCtx, "Error(2028):", group.GroupKey.Id, func() error {
+				_, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(cleanupCtx).Do()
+				return err
+			})
 		})
 	}
 	for _, test := range []struct{ name, key, namespace string }{
@@ -520,13 +569,19 @@ func run(c configuration) (runErr error) {
 	if err := get("get.security", parent.Name); err != nil {
 		return err
 	}
-	if err := record("membership.reject_regular", func() error {
-		if c.mode == "live" {
-			_, e := api.Groups.Memberships.Create(parent.Name, &ci.Membership{PreferredMemberKey: &ci.EntityKey{Id: regular.GroupKey.Id}, Roles: []*ci.MembershipRole{{Name: "MEMBER"}}}).Context(ctx).Do()
-			return e
+	if c.mode == "live" {
+		if err := recordOperation("membership.reject_regular", true, func() (*ci.Operation, error) {
+			return api.Groups.Memberships.Create(parent.Name, &ci.Membership{PreferredMemberKey: &ci.EntityKey{Id: regular.GroupKey.Id}, Roles: []*ci.MembershipRole{{Name: "MEMBER"}}}).Context(ctx).Do()
+		}); err != nil {
+			return err
 		}
-		_, e := dir.Members.Insert(strings.TrimPrefix(parent.Name, "groups/"), &directory.Member{Email: regular.GroupKey.Id, Type: "GROUP"}).Context(ctx).Do()
-		return e
+	} else if err := record("membership.reject_regular", func() error {
+		_, err := dir.Members.Insert(strings.TrimPrefix(parent.Name, "groups/"), &directory.Member{Email: regular.GroupKey.Id, Type: "GROUP"}).Context(ctx).Do()
+		var status *googleapi.Error
+		if !errors.As(err, &status) || status.Code != http.StatusBadRequest {
+			return fmt.Errorf("local membership rejection got %v", err)
+		}
+		return err
 	}); err != nil {
 		return err
 	}
@@ -543,11 +598,43 @@ func run(c configuration) (runErr error) {
 }
 
 func completed(op *ci.Operation) (*ci.Operation, error) {
-	if !op.Done {
+	if op == nil || !op.Done {
 		return op, errors.New("incomplete Cloud Identity operation; v1 discovery exposes no operation polling method")
 	}
 	if op.Error != nil {
 		return op, fmt.Errorf("operation failed: code=%d message=%s", op.Error.Code, op.Error.Message)
 	}
 	return op, nil
+}
+
+func cloudIdentityAbsent(err error, prefix, resource string) bool {
+	var status *googleapi.Error
+	return errors.As(err, &status) && status.Code == http.StatusForbidden &&
+		strings.HasPrefix(status.Message, prefix) && strings.Contains(status.Message, resource)
+}
+
+// Cloud Identity masks absent groups with method-specific forbidden responses.
+// Preserve the observed API error in the trace and fail on unrelated errors.
+func waitForDeletedGroup(ctx context.Context, errorPrefix, resource string, read func() error) error {
+	var lastErr error
+	for attempt := 0; attempt < 12; attempt++ {
+		lastErr = read()
+		var apiErr *googleapi.Error
+		if cloudIdentityAbsent(lastErr, errorPrefix, resource) {
+			return lastErr
+		}
+		if lastErr != nil && (!errors.As(lastErr, &apiErr) ||
+			(apiErr.Code != http.StatusTooManyRequests && apiErr.Code < 500)) {
+			return fmt.Errorf("unexpected response after deleting group %s: %v", resource, lastErr)
+		}
+		if attempt == 11 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("could not confirm group %s no longer resolves (last API error: %v)", resource, lastErr)
 }

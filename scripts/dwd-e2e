@@ -1,63 +1,71 @@
 #!/usr/bin/env python3
 """Verify delegated Workspace authorization in a disposable standalone container."""
+import json
 import os
 import pathlib
 import secrets
-import socket
 import subprocess
 import tempfile
 import uuid
 
+from compose_checks import disposable, exit_on_sigterm, images, published_port
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+AUDIENCE = "http://floci-gws:4590/token"
 
 
 def main():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    base = f"http://127.0.0.1:{port}"
     admin = secrets.token_urlsafe(32)
     with tempfile.TemporaryDirectory(prefix="fgws-dwd-") as temporary:
         directory = pathlib.Path(temporary)
         override = directory / "ports.yaml"
-        override.write_text(f"""services:
+        override.write_text("""services:
   floci-gws:
-    ports: !override ["127.0.0.1:{port}:4590"]
+    ports: !override ["127.0.0.1::4590"]
 """)
-        env = os.environ | {
+        project = "fgws-dwd-" + uuid.uuid4().hex[:12]
+        image_env, tags = images(project, "floci-gws")
+        env = os.environ | image_env | {
             "FLOCI_GWS_AUTH_MODE": "enforcing",
-            "FLOCI_GWS_DWD_TOKEN_URL": base + "/token",
+            "FLOCI_GWS_DWD_TOKEN_URL": AUDIENCE,
             "FLOCI_GWS_DWD_ADMIN_TOKEN": admin,
             "FLOCI_GWS_OIDC_ISSUER": "",
             "FLOCI_GWS_OIDC_CLIENTS": "",
-            "FLOCI_GWS_DWD_TEST_ENDPOINT": base,
+            "FLOCI_GWS_DWD_TEST_AUDIENCE": AUDIENCE,
             "FLOCI_GWS_DWD_TEST_CONTROL": admin,
             "FLOCI_GWS_DWD_TEST_STATE": str(directory / "state.json"),
         }
-        compose = ["docker", "compose", "-p", "fgws-dwd-" + uuid.uuid4().hex[:12],
+        compose = ["docker", "compose", "-p", project,
                    "-f", "compose.yaml", "-f", "compose.persistence.yaml", "-f", str(override)]
 
         def run(*args, timeout=120):
             subprocess.run(compose + list(args), cwd=ROOT, env=env, check=True, timeout=timeout)
 
         def stage(name):
-            subprocess.run(["go", "test", "./internal/server", "-run", "^TestDWDStandaloneContainer$", "-count=1", "-v"],
-                           cwd=ROOT, env=env | {"FLOCI_GWS_DWD_TEST_STAGE": name}, check=True, timeout=180)
+            port = published_port(compose + ["port", "floci-gws", "4590"], ROOT, env)
+            result = subprocess.run(
+                ["go", "test", "./internal/server", "-run", "^TestDWDStandaloneContainer$", "-count=1", "-json"],
+                cwd=ROOT, env=env | {
+                    "FLOCI_GWS_DWD_TEST_STAGE": name,
+                    "FLOCI_GWS_DWD_TEST_ENDPOINT": f"http://127.0.0.1:{port}",
+                }, stdout=subprocess.PIPE, text=True, timeout=180,
+            )
+            print(result.stdout, end="", flush=True)
+            result.check_returncode()
+            events = (json.loads(line) for line in result.stdout.splitlines())
+            if not any(event.get("Test") == "TestDWDStandaloneContainer" and event.get("Action") == "pass"
+                       for event in events):
+                raise RuntimeError(f"DWD stage {name} did not run TestDWDStandaloneContainer")
 
-        try:
+        with disposable(compose, env, ROOT, tags):
             run("up", "-d", "--build", "--wait", "--wait-timeout", "90", "floci-gws", timeout=600)
             stage("seed")
             run("kill", "floci-gws", timeout=30)
             run("up", "-d", "--no-build", "--wait", "--wait-timeout", "90", "floci-gws")
             stage("restart")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            subprocess.run(compose + ["logs", "--no-color", "--tail", "100"], cwd=ROOT, env=env,
-                           check=False, timeout=30)
-            raise
-        finally:
-            run("down", "--volumes", "--remove-orphans", timeout=60)
     print("PASS: standalone Workspace DWD grant, official SDK write/read, forced restart, expiry on restart, and revocation")
 
 
 if __name__ == "__main__":
+    exit_on_sigterm()
     main()

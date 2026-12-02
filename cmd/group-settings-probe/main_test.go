@@ -66,3 +66,37 @@ func TestOfficialGroupsSettingsRecordedLiveContracts(t *testing.T) {
 		t.Fatalf("expected 130 live cases, got %d", count)
 	}
 }
+
+func TestArchiveTransitionProbeStartsFromArchivedGroup(t *testing.T) {
+	handler, err := server.HandlerForOrganization("example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "transition.jsonl")
+	if err := run("local", srv.URL, "example.test", path, "archive_transition"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []caseResult
+	for row := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		var result caseResult
+		if err := json.Unmarshal([]byte(row), &result); err != nil {
+			t.Fatal(err)
+		}
+		cases = append(cases, result)
+	}
+	if len(cases) != 5 {
+		t.Fatalf("wanted default state and four transition steps, got %d cases", len(cases))
+	}
+	for _, index := range []int{1, 3} {
+		start := cases[index]
+		if start.Status != 200 || start.Readback["archiveOnly"] != "true" || start.Readback["whoCanPostMessage"] != "NONE_CAN_POST" {
+			t.Fatalf("archive setup at step %d: %+v", index, start)
+		}
+	}
+}
