@@ -65,8 +65,12 @@ func run() error {
 	})
 }
 
-// cleanupDelay spaces lookups of an unconfirmed create while it propagates.
-var cleanupDelay = 5 * time.Second
+// cleanupDelay spaces lookups of an unconfirmed create while it propagates;
+// unconfirmedCleanup bounds how long they continue.
+var (
+	cleanupDelay       = 5 * time.Second
+	unconfirmedCleanup = 2 * time.Minute
+)
 
 var expectedEvents = []string{"CREATE_GROUP", "CHANGE_GROUP_NAME", "CHANGE_GROUP_DESCRIPTION"}
 
@@ -81,7 +85,7 @@ func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, do
 		if !probegroup.CreateOutcomeUnknown(err) {
 			return probegroup.CreateError(address, err)
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), unconfirmedCleanup)
 		defer cancel()
 		cleanupAPI, cleanupErr := cleanupService(cleanupCtx)
 		if cleanupErr != nil {

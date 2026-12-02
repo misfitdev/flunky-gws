@@ -85,6 +85,7 @@ func TestLiveCreateTracksFixtureWhenOutcomeUnknown(t *testing.T) {
 		{"pending operation", `{"done":false}`, http.StatusOK, true, false},
 		{"conflict", `{"error":{"code":409,"message":"exists"}}`, http.StatusConflict, false, false},
 		{"terminal rejection", `{"done":true,"error":{"code":3,"message":"invalid"}}`, http.StatusOK, false, false},
+		{"terminal deadline exceeded", `{"done":true,"error":{"code":4,"message":"deadline"}}`, http.StatusOK, true, false},
 		{"created", `{"done":true,"response":{}}`, http.StatusOK, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

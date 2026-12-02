@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"github.com/misfitdev/floci-gws/internal/probegroup"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	directory "google.golang.org/api/admin/directory/v1"
 	reports "google.golang.org/api/admin/reports/v1"
@@ -23,7 +25,8 @@ func TestMatchAuditEventByGroupEmail(t *testing.T) {
 }
 
 func TestAmbiguousCreateIsCleanedUpOrReported(t *testing.T) {
-	cleanupDelay = 0
+	cleanupDelay, unconfirmedCleanup, probegroup.UnconfirmedRetryInterval = 0, 300*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { probegroup.UnconfirmedRetryInterval = 2 * time.Second })
 	for _, tc := range []struct {
 		name      string
 		committed bool

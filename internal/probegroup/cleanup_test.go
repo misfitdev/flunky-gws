@@ -1,6 +1,7 @@
 package probegroup
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	directory "google.golang.org/api/admin/directory/v1"
 	"google.golang.org/api/googleapi"
@@ -107,7 +109,9 @@ func TestDeleteUnconfirmedRequiresRunIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = DeleteUnconfirmed(t.Context(), api, "probe@example.test", "probe-run", 0)
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			err = DeleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0)
 			if test.deleted != (err == nil) || test.deleted != (deletes.Load() == 1) {
 				t.Fatalf("err=%v deletes=%d, want deleted %t", err, deletes.Load(), test.deleted)
 			}
@@ -132,5 +136,48 @@ func TestCreateOutcomeUnknown(t *testing.T) {
 		if got := CreateOutcomeUnknown(test.err); got != test.want {
 			t.Errorf("CreateOutcomeUnknown(%v) = %t", test.err, got)
 		}
+	}
+}
+
+func TestDeleteUnconfirmedWaitsForLatePropagation(t *testing.T) {
+	UnconfirmedRetryInterval = 10 * time.Millisecond
+	t.Cleanup(func() { UnconfirmedRetryInterval = 2 * time.Second })
+	var lookups, deletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/probe@example.test":
+			// The committed create becomes visible only after ten lookups.
+			if lookups.Add(1) <= 10 || deletes.Load() > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"error":{"code":404,"message":"not found"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"id":"g1","email":"probe@example.test","name":"probe-run"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/admin/directory/v1/groups/g1":
+			deletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/g1":
+			if deletes.Load() == 0 {
+				fmt.Fprint(w, `{"id":"g1","email":"probe@example.test","name":"probe-run"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"code":404,"message":"not found"}}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	api, err := directory.NewService(t.Context(), option.WithoutAuthentication(), option.WithEndpoint(srv.URL+"/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := DeleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0); err != nil || deletes.Load() != 1 {
+		t.Fatalf("late-visible group: err=%v deletes=%d", err, deletes.Load())
 	}
 }

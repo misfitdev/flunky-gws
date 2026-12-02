@@ -114,6 +114,9 @@ func TestCommittedCreateWithLostResponseIsCleanedUp(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("list groups returned HTTP %d", response.StatusCode)
+			}
 			var groups directory.Groups
 			if err := json.NewDecoder(response.Body).Decode(&groups); err != nil {
 				t.Fatal(err)
