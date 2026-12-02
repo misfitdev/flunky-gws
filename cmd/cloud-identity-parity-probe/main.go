@@ -254,15 +254,8 @@ func run(c configuration) (runErr error) {
 	defer func() {
 		cleanupOne := func(cleanupCtx context.Context, group *ci.Group) {
 			var cleanupErr error
-			// An unconfirmed create can become visible late. Look it up until
-			// three quarters of this fixture's budget, leaving time to delete
-			// a group found on the last lookup.
-			lookupCtx := cleanupCtx
-			if deadline, ok := cleanupCtx.Deadline(); ok {
-				var cancel context.CancelFunc
-				lookupCtx, cancel = context.WithDeadline(cleanupCtx, deadline.Add(-time.Until(deadline)/4))
-				defer cancel()
-			}
+			lookupCtx, cancel := probegroup.LookupContext(cleanupCtx)
+			defer cancel()
 			for group.Name == "" {
 				lookup, err := api.Groups.Lookup().GroupKeyId(group.GroupKey.Id).Context(lookupCtx).Do()
 				if err == nil {

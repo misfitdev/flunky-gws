@@ -126,6 +126,9 @@ func (e *apiError) Error() string { return e.text }
 func bad(text string) error       { return &apiError{status: 400, reason: "invalid", text: text} }
 func missing(text string) error   { return &apiError{status: 404, reason: "notFound", text: text} }
 func conflict(text string) error  { return &apiError{status: 409, reason: "duplicate", text: text} }
+
+var errRouteNotFound = missing("route not found")
+
 func cycle(text string) error {
 	return &apiError{status: 412, reason: "conditionNotMet", text: text, location: "If-Match", locationType: "header"}
 }
@@ -317,7 +320,7 @@ func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.EscapedPath(), "/"), "/")
 	if len(parts) < 4 {
-		writeError(w, missing("route not found"))
+		writeError(w, errRouteNotFound)
 		return
 	}
 	for i, part := range parts {
@@ -329,7 +332,7 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		parts[i] = key
 	}
 	if parts[0] != "admin" || parts[1] != "directory" || parts[2] != "v1" {
-		writeError(w, missing("route not found"))
+		writeError(w, errRouteNotFound)
 		return
 	}
 	if err := responseFormat(r, "media", "proto"); err != nil {
@@ -349,7 +352,7 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(parts) == 1 && r.Method == http.MethodPost {
 			result, status, err = d.locked(func() (any, int, error) { return d.insertGuest(r) })
 		} else {
-			err = missing("route not found")
+			err = errRouteNotFound
 		}
 	case "customer":
 		result, status, err = d.orgUnitsRoute(r, parts[1:])
@@ -357,13 +360,12 @@ func (d *Directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(parts) == 2 && parts[1] == "stop" && r.Method == http.MethodPost {
 			result, status, err = d.locked(func() (any, int, error) { return d.stopChannel(r, "directory") })
 		} else {
-			err = missing("route not found")
+			err = errRouteNotFound
 		}
 	default:
-		err = missing("route not found")
+		err = errRouteNotFound
 	}
-	var routeErr *apiError
-	if errors.As(err, &routeErr) && routeErr.status == http.StatusNotFound && routeErr.text == "route not found" && responsefields.Documented(r.Method, r.URL.EscapedPath()) {
+	if errors.Is(err, errRouteNotFound) && responsefields.Documented(r.Method, r.URL.EscapedPath()) {
 		err = unsupported("this Directory method is not implemented")
 	}
 	if err != nil {

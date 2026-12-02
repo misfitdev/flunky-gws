@@ -95,10 +95,7 @@ func CreateFailed(ctx context.Context, api *directory.Service, address, name str
 	return fmt.Errorf("create disposable group %s: outcome unknown; cleanup found and deleted it: %w", address, err)
 }
 
-// UnconfirmedRetryInterval is the minimum spacing between lookups of a group
-// whose create outcome is unknown. Callers pacing in local mode pass a zero
-// delay, but a committed create can still be finishing.
-var UnconfirmedRetryInterval = 2 * time.Second
+const unconfirmedRetryInterval = 2 * time.Second
 
 // unconfirmedWindow bounds lookups when ctx carries no deadline.
 const unconfirmedWindow = 2 * time.Minute
@@ -108,20 +105,26 @@ const unconfirmedWindow = 2 * time.Minute
 // both match the create request; otherwise the address is reported for manual
 // verification.
 func DeleteUnconfirmed(ctx context.Context, api *directory.Service, address, name string, delay time.Duration) error {
+	return deleteUnconfirmed(ctx, api, address, name, delay, max(delay, unconfirmedRetryInterval))
+}
+
+// LookupContext reserves the last quarter of the cleanup budget for deletion.
+func LookupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/4))
+}
+
+func deleteUnconfirmed(ctx context.Context, api *directory.Service, address, name string, delay, interval time.Duration) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, unconfirmedWindow)
 		defer cancel()
 	}
-	interval := max(delay, UnconfirmedRetryInterval)
-	// Stop looking up early enough to verify and delete a group found on the
-	// last lookup: a 404 does not prove absence while a create propagates.
-	lookupCtx := ctx
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		lookupCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/4))
-		defer cancel()
-	}
+	lookupCtx, cancel := LookupContext(ctx)
+	defer cancel()
 	var last error
 	for {
 		group, err := api.Groups.Get(address).Context(lookupCtx).Do()

@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -41,6 +42,17 @@ func TestOfficialDirectoryGroupsGetKeysAndErrors(t *testing.T) {
 		}
 	}
 
+	resp, err := http.Get(srv.URL + "/admin/%64irectory/v1/groups/" + created.Id + "?fields=email")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projected directory.Group
+	decodeErr := json.NewDecoder(resp.Body).Decode(&projected)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || decodeErr != nil || projected.Email != created.Email || projected.Id != "" {
+		t.Fatalf("masked escaped path: HTTP %d, group %+v, error %v", resp.StatusCode, projected, decodeErr)
+	}
+
 	_, err = dir.Groups.Get("missing@example.test").Do()
 	var apiErr *googleapi.Error
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotFound || len(apiErr.Errors) != 1 || apiErr.Errors[0].Reason != "notFound" {
@@ -52,7 +64,7 @@ func TestOfficialDirectoryGroupsGetKeysAndErrors(t *testing.T) {
 	}
 
 	// The SDK cannot send a repeated fields parameter.
-	resp, err := http.Get(srv.URL + "/admin/directory/v1/groups/" + created.Id + "?fields=email&fields=id")
+	resp, err = http.Get(srv.URL + "/admin/directory/v1/groups/" + created.Id + "?fields=email&fields=id")
 	if err != nil {
 		t.Fatal(err)
 	}

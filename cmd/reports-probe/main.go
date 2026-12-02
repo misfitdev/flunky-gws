@@ -60,21 +60,14 @@ func run() error {
 	if _, err := rep.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).Context(ctx).Do(); err != nil {
 		return fmt.Errorf("Reports read scope: %w", err)
 	}
-	return probe(ctx, dir, rep, domain, func(ctx context.Context) (*directory.Service, error) {
+	return probe(ctx, dir, rep, domain, 2*time.Minute, func(ctx context.Context) (*directory.Service, error) {
 		return directory.NewService(ctx, option.WithTokenSource(cfg.TokenSource(ctx)))
 	})
 }
 
-// cleanupDelay spaces lookups of an unconfirmed create while it propagates;
-// unconfirmedCleanup bounds how long they continue.
-var (
-	cleanupDelay       = 5 * time.Second
-	unconfirmedCleanup = 2 * time.Minute
-)
-
 var expectedEvents = []string{"CREATE_GROUP", "CHANGE_GROUP_NAME", "CHANGE_GROUP_DESCRIPTION"}
 
-func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, domain string,
+func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, domain string, unconfirmedCleanup time.Duration,
 	cleanupService func(context.Context) (*directory.Service, error),
 ) (runErr error) {
 	started := time.Now().UTC()
@@ -91,7 +84,7 @@ func probe(ctx context.Context, dir *directory.Service, rep *reports.Service, do
 		if cleanupErr != nil {
 			return errors.Join(probegroup.CreateError(address, err), cleanupErr)
 		}
-		return probegroup.CreateFailed(cleanupCtx, cleanupAPI, address, name, cleanupDelay, err)
+		return probegroup.CreateFailed(cleanupCtx, cleanupAPI, address, name, 5*time.Second, err)
 	}
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"github.com/misfitdev/floci-gws/internal/probegroup"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,8 +24,6 @@ func TestMatchAuditEventByGroupEmail(t *testing.T) {
 }
 
 func TestAmbiguousCreateIsCleanedUpOrReported(t *testing.T) {
-	cleanupDelay, unconfirmedCleanup, probegroup.UnconfirmedRetryInterval = 0, 300*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { probegroup.UnconfirmedRetryInterval = 2 * time.Second })
 	for _, tc := range []struct {
 		name      string
 		committed bool
@@ -72,7 +69,7 @@ func TestAmbiguousCreateIsCleanedUpOrReported(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = probe(t.Context(), dir, rep, "example.test", func(context.Context) (*directory.Service, error) { return dir, nil })
+			err = probe(t.Context(), dir, rep, "example.test", 300*time.Millisecond, func(context.Context) (*directory.Service, error) { return dir, nil })
 			if err == nil || !strings.Contains(err.Error(), requested) || !strings.Contains(err.Error(), tc.want) || deleted != tc.committed {
 				t.Fatalf("error %v, deleted %v; want %q naming %q", err, deleted, tc.want, requested)
 			}

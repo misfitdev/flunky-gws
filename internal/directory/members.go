@@ -37,7 +37,7 @@ func (d *Directory) membersRoute(r *http.Request, group *record, path []string) 
 			return nil, 204, nil
 		}
 	}
-	return nil, 0, missing("route not found")
+	return nil, 0, errRouteNotFound
 }
 
 func findMember(group *record, key string) *record {
@@ -45,7 +45,7 @@ func findMember(group *record, key string) *record {
 		return member
 	}
 	for _, member := range group.members {
-		if strings.EqualFold(str(member.data, "email"), key) {
+		if memberEmailMatches(member, key) {
 			return member
 		}
 	}
@@ -74,16 +74,30 @@ func memberForOwner(group, owner *record, kind string) *record {
 	// Older email-only members keep their stored membership IDs when a
 	// Directory user is later modeled. Resolve them without rekeying.
 	if kind == "user" {
-		if member := findMember(group, primaryEmail(owner)); member != nil && str(member.data, "type") == "USER" {
-			return member
-		}
-		for _, address := range owner.aliases {
-			if member := findMember(group, address); member != nil && str(member.data, "type") == "USER" {
+		for _, address := range userMembershipAddresses(group, owner) {
+			if member := findMember(group, address); isUserMember(member) {
 				return member
 			}
 		}
 	}
 	return nil
+}
+
+// Email-only rows can match a user within the same customer. Lookup tries
+// the primary address before aliases.
+func userMembershipAddresses(group, user *record) []string {
+	if group.customer != user.customer {
+		return nil
+	}
+	return append([]string{primaryEmail(user)}, user.aliases...)
+}
+
+func isUserMember(member *record) bool {
+	return member != nil && str(member.data, "type") == "USER"
+}
+
+func memberEmailMatches(member *record, address string) bool {
+	return strings.EqualFold(str(member.data, "email"), address)
 }
 
 func (d *Directory) refreshMemberEmail(id, address string) {

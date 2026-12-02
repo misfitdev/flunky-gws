@@ -91,7 +91,7 @@ func (s *Server) authenticateClient(r *http.Request, form url.Values) (string, b
 // beginExchange claims the code and reserves capacity in one critical
 // section. A temporary capacity failure leaves the code available for retry.
 func (s *Server) beginExchange(form url.Values, clientID string) (authorizationCode, string) {
-	s.reclaimRetired()
+	s.reclaimRetired("")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -198,23 +198,29 @@ func sameSubject(current, issued User) bool {
 	return current.Email == issued.Email && current.Epoch == issued.Epoch && current.Generation == issued.Generation
 }
 
-// reclaimRetired removes codes and tokens whose account changed or whose
-// Workspace state was replaced; they never become valid again and must not
-// hold capacity until expiry. It runs only near capacity and never holds s.mu
-// while calling the store, because admin fixture routes take the Workspace
-// request lock before s.mu.
-func (s *Server) reclaimRetired() {
+// Reclaim only credentials observed before the store lookup. The store
+// acquires the Workspace request lock, which must precede s.mu.
+func (s *Server) reclaimRetired(clientID string) {
 	s.mu.Lock()
-	if len(s.codes) < maxInFlight && len(s.accessTokens)+s.exchanging < maxInFlight {
+	allCodes := len(s.codes) >= maxInFlight
+	tokensFull := len(s.accessTokens)+s.exchanging >= maxInFlight
+	if !allCodes && !tokensFull && clientID == "" {
 		s.mu.Unlock()
 		return
 	}
-	users := map[string]User{}
-	for _, code := range s.codes {
-		users[code.user.ID] = code.user
+	codes, tokens := map[string]User{}, map[string]User{}
+	users := map[string]struct{}{}
+	for id, code := range s.codes {
+		if allCodes || clientID != "" && code.clientID == clientID {
+			codes[id] = code.user
+			users[code.user.ID] = struct{}{}
+		}
 	}
-	for _, token := range s.accessTokens {
-		users[token.user.ID] = token.user
+	if tokensFull {
+		for id, token := range s.accessTokens {
+			tokens[id] = token.user
+			users[token.user.ID] = struct{}{}
+		}
 	}
 	s.mu.Unlock()
 	live := make(map[string]User, len(users))
@@ -229,13 +235,13 @@ func (s *Server) reclaimRetired() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, code := range s.codes {
-		if retired(code.user) {
+	for id, user := range codes {
+		if retired(user) {
 			delete(s.codes, id)
 		}
 	}
-	for id, token := range s.accessTokens {
-		if retired(token.user) {
+	for id, user := range tokens {
+		if retired(user) {
 			delete(s.accessTokens, id)
 		}
 	}

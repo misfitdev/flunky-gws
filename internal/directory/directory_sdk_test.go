@@ -788,10 +788,13 @@ func TestOfficialClientDeleteUserRemovesEveryEmailOnlyMembership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, address := range []string{"person@example.test", "person-alias@example.test"} {
-		if _, err := api.Members.Insert(group.Id, &admin.Member{Email: address}).Do(); err != nil {
-			t.Fatal(err)
-		}
+	primary, err := api.Members.Insert(group.Id, &admin.Member{Email: "person@example.test"}).Do()
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := api.Members.Insert(group.Id, &admin.Member{Email: "person-alias@example.test"}).Do()
+	if err != nil {
+		t.Fatal(err)
 	}
 	user, err := api.Users.Insert(&admin.User{
 		PrimaryEmail: "person@example.test", Name: &admin.UserName{GivenName: "P", FamilyName: "Person"}, Password: "test-only-password",
@@ -801,6 +804,12 @@ func TestOfficialClientDeleteUserRemovesEveryEmailOnlyMembership(t *testing.T) {
 	}
 	if _, err := api.Users.Aliases.Insert(user.Id, &admin.Alias{Alias: "person-alias@example.test"}).Do(); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := api.Members.Get(group.Id, user.Id).Do(); err != nil || got.Id != primary.Id {
+		t.Fatalf("member by user ID: %#v (%v), want primary membership %s", got, err, primary.Id)
+	}
+	if got, err := api.Members.Get(group.Id, alias.Id).Do(); err != nil || got.Id != alias.Id {
+		t.Fatalf("member by membership ID: %#v (%v), want alias membership %s", got, err, alias.Id)
 	}
 	if err := api.Users.Delete(user.Id).Do(); err != nil {
 		t.Fatal(err)

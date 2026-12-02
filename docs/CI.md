@@ -27,7 +27,7 @@ Module cache keys follow the dependency manifests. Build cache keys also include
 | Workspace E2E gate | Disposable joint SDK workflow and a Chromium sign-in, callback, session, and Pub/Sub round trip. |
 | PR title and commits | Conventional Commit format, including the PR title used for squash merges. |
 
-Add official-client coverage and a named matrix entry when adding an API surface. A named suite fails when it runs zero tests. Combined Reports and recorded-live suites require a passing result from each required test family. The quality job runs all packages and publishes the Go statement coverage profile. [Coverage guide](COVERAGE.md)
+Add official-client coverage and update [the SDK matrix](../.github/sdk-suites.json) when adding an API surface. The matrix patterns match top-level test names. `TestSDKSuiteAssignment` checks that every server test matches exactly one suite. A named suite fails when it runs zero tests. Combined Reports and recorded-live suites require a passing result from each required test family. The quality job runs all packages and publishes the Go statement coverage profile. [Coverage guide](COVERAGE.md)
 
 ## Local commands
 

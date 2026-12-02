@@ -60,3 +60,26 @@ func TestSheetsSparseColumnReadPreservesHoles(t *testing.T) {
 		t.Fatal("unexpected sparse column-major response")
 	}
 }
+
+func TestSheetsGridReadbackPositionBoundary(t *testing.T) {
+	grid := make([][]any, maxGridReadbackPositions)
+	grid[len(grid)-2] = []any{"last"}
+	tab := &sheetTab{grid: grid}
+	sheet := &spreadsheetRecord{tabs: []*sheetTab{tab}}
+	if sheet.gridReadbackExceedsLimit() {
+		t.Fatal("grid at the position limit was rejected")
+	}
+	grid[len(grid)-1] = grid[len(grid)-2]
+	grid[len(grid)-2] = nil
+	if !sheet.gridReadbackExceedsLimit() {
+		t.Fatal("grid one position past the limit was accepted")
+	}
+}
+
+func TestSheetsClearTrimsStoredGrid(t *testing.T) {
+	tab := &sheetTab{grid: [][]any{{"keep", "clear"}, nil, {nil, "clear"}}}
+	a1Range{tab: tab, startCol: 1, endCol: 2, endRow: 3}.clear()
+	if len(tab.grid) != 1 || len(tab.grid[0]) != 1 || tab.grid[0][0] != "keep" {
+		t.Fatalf("clear left unpopulated positions in storage: %#v", tab.grid)
+	}
+}

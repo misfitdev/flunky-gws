@@ -4,6 +4,7 @@ package responsefields
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -51,6 +52,9 @@ func KnownField(schemaName, field string) bool {
 // path. An absent or unparsable mask selects everything; Wrap rejects
 // unparsable masks before the handler runs.
 func Selects(r *http.Request, path ...string) bool {
+	if selected, ok := r.Context().Value(selectionKey{}).(*selection); ok {
+		return selected.includes(path)
+	}
 	// ParseQuery keeps well-formed pairs even when another pair is malformed.
 	query, _ := url.ParseQuery(r.URL.RawQuery)
 	if query.Get("fields") == "" {
@@ -61,16 +65,22 @@ func Selects(r *http.Request, path ...string) bool {
 	if err != nil {
 		return true
 	}
+	return selected.includes(path)
+}
+
+type selectionKey struct{}
+
+func (s *selection) includes(path []string) bool {
 	for _, name := range path {
-		if selected.leaf {
+		if s.leaf {
 			return true
 		}
 		// Match project, which unions the wildcard with the named branch.
-		next := union(selected.fields["*"], selected.fields[name])
+		next := union(s.fields["*"], s.fields[name])
 		if next == nil {
 			return false
 		}
-		selected = next
+		s = next
 	}
 	return true
 }
@@ -102,12 +112,17 @@ func Documented(method, escapedPath string) bool {
 	if !ok {
 		return false
 	}
-	for _, route := range contractData.Routes {
-		if route.Method == method && route.pattern.MatchString(escapedPath) {
-			return true
+	return matchRoute(method, escapedPath) != nil
+}
+
+func matchRoute(method, path string) *route {
+	for i := range contractData.Routes {
+		r := &contractData.Routes[i]
+		if r.Method == method && r.pattern.MatchString(path) {
+			return r
 		}
 	}
-	return false
+	return nil
 }
 
 func load() {
@@ -380,14 +395,11 @@ func Wrap(next http.Handler) http.Handler {
 		}
 		var responseSchema *schema
 		path := r.URL.EscapedPath()
-		if strings.HasPrefix(path, "/admin/directory/v1/") {
+		if strings.HasPrefix(r.URL.Path, "/admin/directory/v1/") {
 			path, _ = canonicalPath(path)
 		}
-		for _, route := range contractData.Routes {
-			if route.Method == r.Method && route.pattern.MatchString(path) {
-				responseSchema = contractData.Schemas[route.Schema]
-				break
-			}
+		if matched := matchRoute(r.Method, path); matched != nil {
+			responseSchema = contractData.Schemas[matched.Schema]
 		}
 		if responseSchema == nil {
 			fail(w, 501, "floci-gws: partial response schema is not implemented for this route")
@@ -403,7 +415,7 @@ func Wrap(next http.Handler) http.Handler {
 			return
 		}
 		buffer := &responseBuffer{headers: make(http.Header)}
-		next.ServeHTTP(buffer, r)
+		next.ServeHTTP(buffer, r.WithContext(context.WithValue(r.Context(), selectionKey{}, selected)))
 		body := buffer.body.Bytes()
 		if buffer.status < 400 && buffer.status != 204 {
 			var value any

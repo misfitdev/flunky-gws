@@ -37,10 +37,8 @@ type recordRows struct {
 	activities map[uint64]string
 }
 
+// persistRecords writes a snapshot already checked by validateSnapshot.
 func persistRecords(ctx context.Context, tx *sql.Tx, s stateSnapshot, previous *recordRows, committed *recordRows) error {
-	if err := validateSnapshot(s, s.Organization, false); err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO organizations (singleton,organization,next_id,primary_domain,audit_sequence) VALUES (1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET next_id=excluded.next_id,primary_domain=excluded.primary_domain,audit_sequence=excluded.audit_sequence WHERE next_id!=excluded.next_id OR primary_domain!=excluded.primary_domain OR audit_sequence!=excluded.audit_sequence`, s.Organization, s.Next, s.Primary, s.AuditSeq); err != nil {
 		return err
 	}

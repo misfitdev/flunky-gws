@@ -484,8 +484,6 @@ func (a a1Range) valueRange(major, render string) object {
 // its position while the state lock is held.
 const maxGridReadbackPositions = 1_000_000
 
-// populatedRows returns the rows up to and including the last row holding a
-// value. values.clear leaves nil cells behind, so trailing rows can be empty.
 func populatedRows(grid [][]any) [][]any {
 	for last := len(grid) - 1; last >= 0; last-- {
 		for _, cell := range grid[last] {
@@ -497,7 +495,6 @@ func populatedRows(grid [][]any) [][]any {
 	return nil
 }
 
-// populatedCells drops trailing nil cells, which values.clear leaves behind.
 func populatedCells(cells []any) []any {
 	last := len(cells) - 1
 	for last >= 0 && cells[last] == nil {
@@ -506,7 +503,7 @@ func populatedCells(cells []any) []any {
 	return cells[:last+1]
 }
 
-func (s *spreadsheetRecord) responseWithGrid() (object, error) {
+func (s *spreadsheetRecord) gridReadbackExceedsLimit() bool {
 	total := 0
 	for _, tab := range s.tabs {
 		if tab.objectSheet {
@@ -514,9 +511,16 @@ func (s *spreadsheetRecord) responseWithGrid() (object, error) {
 		}
 		for _, cells := range populatedRows(tab.grid) {
 			total += 1 + len(populatedCells(cells))
+			if total > maxGridReadbackPositions {
+				return true
+			}
 		}
 	}
-	if total > maxGridReadbackPositions {
+	return false
+}
+
+func (s *spreadsheetRecord) responseWithGrid() (object, error) {
+	if s.gridReadbackExceedsLimit() {
 		return nil, unsupported(fmt.Sprintf("includeGridData for more than %d row and cell positions is not implemented; read values with spreadsheets.values.get", maxGridReadbackPositions))
 	}
 	response := s.response()

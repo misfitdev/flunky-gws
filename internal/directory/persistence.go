@@ -158,17 +158,7 @@ func (d *Directory) snapshotLocked() stateSnapshot {
 	return s
 }
 
-func (d *Directory) restoreLocked(s stateSnapshot, strict bool) error {
-	if err := validateSnapshot(s, d.configured, strict); err != nil {
-		return err
-	}
-	d.restoreSnapshotLocked(s, false)
-	return nil
-}
-
-// restoreSnapshotLocked applies a snapshot without validation. Use it only for
-// snapshots this process encoded itself. rollback keeps live memory watches
-// whose registration is unchanged; any other restore rebuilds them.
+// restoreSnapshotLocked requires validated state or a local rollback snapshot.
 func (d *Directory) restoreSnapshotLocked(s stateSnapshot, rollback bool) {
 	d.importPending = false
 	d.next, d.primary, d.auditSeq = s.Next, s.Primary, s.AuditSeq
@@ -637,9 +627,7 @@ func (d *Directory) initializeSQLite(ctx context.Context, path string) error {
 		if snapshot.Organization != d.configured {
 			return errors.New("database belongs to another organization")
 		}
-		if err := d.restoreLocked(snapshot, false); err != nil {
-			return err
-		}
+		d.restoreSnapshotLocked(snapshot, false)
 	case !errors.Is(err, sql.ErrNoRows):
 		return err
 	}
@@ -858,25 +846,25 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 		next.ServeHTTP(w, r)
 		return
 	}
-	if d.db == nil && d.skipMemoryRollback {
-		d.serveWithoutSnapshot(w, r, next)
-		return
-	}
-	before, err := d.encodeState()
-	if err != nil {
-		writeError(w, err)
-		return
+	var before []byte
+	if d.db != nil || !d.skipMemoryRollback {
+		var err error
+		before, err = d.encodeState()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
 	}
 	d.mu.Lock()
 	d.inRequest = true
 	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		d.inRequest = false
-		d.mu.Unlock()
-	}()
+	keepOnFailure := before == nil
 	restore := func() error {
+		if before == nil {
+			return nil
+		}
 		err := d.loadState(before)
+		before = nil
 		if err != nil {
 			d.storageErr = err
 			slog.Error("state rollback failed", "error", err)
@@ -885,16 +873,16 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 	}
 	// If normal control flow is interrupted before commit, restore while
 	// requestMu is still held. net/http can then handle the original panic.
-	resolved := false
+	succeeded := false
 	defer func() {
-		if !resolved {
+		if !succeeded {
 			_ = restore()
 		}
+		d.finishWorkspaceWrite(succeeded, keepOnFailure)
 	}()
 	next.ServeHTTP(w, r)
 	if w.status >= 400 {
 		err := restore()
-		resolved = true
 		if err != nil {
 			*w = responseBuffer{}
 			writeError(w, err)
@@ -908,23 +896,31 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 		}
 		if err != nil {
 			_ = restore()
-			resolved = true
 			*w = responseBuffer{}
 			writeError(w, fmt.Errorf("state commit failed: %w", err))
 			return
 		}
 	}
-	resolved = true
+	succeeded = true
+}
+
+func (d *Directory) finishWorkspaceWrite(succeeded, keepOnFailure bool) {
 	d.mu.Lock()
-	if d.db == nil {
+	defer d.mu.Unlock()
+	if succeeded && d.db == nil {
 		for _, notice := range d.pending {
 			d.deliverMemoryLocked(notice)
 		}
 	}
-	d.publishImportLocked(true)
+	// A rollback clears importPending. Without a snapshot an applied import
+	// remains visible even if the request fails.
+	if d.importPending && (succeeded || keepOnFailure) {
+		d.importGeneration++
+	}
+	d.importPending = false
 	d.pending = nil
 	d.resetOutbox = false
-	d.mu.Unlock()
+	d.inRequest = false
 }
 
 func (d *Directory) allowWorkspaceRequest(w http.ResponseWriter, r *http.Request, guard func(http.ResponseWriter, *http.Request) bool) bool {
@@ -950,6 +946,9 @@ func (d *Directory) commitState(ctx context.Context, raw []byte) error {
 	defer tx.Rollback()
 	var snapshot stateSnapshot
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return err
+	}
+	if err := validateSnapshot(snapshot, snapshot.Organization, false); err != nil {
 		return err
 	}
 	var rows recordRows
@@ -1134,9 +1133,10 @@ func (d *Directory) importState(r *http.Request, s stateSnapshot) error {
 	if !empty && r.URL.Query().Get("reset") != "true" {
 		return conflict("state is not empty; use reset=true")
 	}
-	if err := d.restoreLocked(s, true); err != nil {
+	if err := validateSnapshot(s, d.configured, true); err != nil {
 		return bad(err.Error())
 	}
+	d.restoreSnapshotLocked(s, false)
 	d.resetOutbox = true
 	if d.inRequest {
 		d.importPending = true
@@ -1144,38 +1144,4 @@ func (d *Directory) importState(r *http.Request, s stateSnapshot) error {
 		d.importGeneration++
 	}
 	return nil
-}
-
-// serveWithoutSnapshot holds memory-mode notices until the request succeeds
-// but cannot undo state changes made before a failure.
-func (d *Directory) serveWithoutSnapshot(w *responseBuffer, r *http.Request, next http.Handler) {
-	d.mu.Lock()
-	d.inRequest = true
-	d.mu.Unlock()
-	succeeded := false
-	defer func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		if succeeded {
-			for _, notice := range d.pending {
-				d.deliverMemoryLocked(notice)
-			}
-		}
-		// Without a snapshot a failed import is not undone, so its tokens
-		// must be retired either way.
-		d.publishImportLocked(true)
-		d.pending = nil
-		d.inRequest = false
-	}()
-	next.ServeHTTP(w, r)
-	succeeded = w.status < 400
-}
-
-// publishImportLocked applies or discards a staged state import at the end of
-// a request.
-func (d *Directory) publishImportLocked(committed bool) {
-	if committed && d.importPending {
-		d.importGeneration++
-	}
-	d.importPending = false
 }

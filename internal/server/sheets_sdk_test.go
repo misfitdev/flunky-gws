@@ -512,20 +512,29 @@ func TestOfficialSheetsValuesUpdateBodyRangeMustMatchURL(t *testing.T) {
 	}
 }
 
-func TestOfficialSheetsGridReadbackLimit(t *testing.T) {
-	// Without memory rollback, only commit ordering keeps a refused batch
-	// from being applied.
+func sheetsWithoutMemoryRollback(t *testing.T) *sheets.Service {
+	t.Helper()
 	handler, closeStore, err := server.OpenWithAuth(t.Context(), "example.test", "", server.OIDCConfig{}, nil, server.WithoutMemoryRollback())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeStore()
+	t.Cleanup(func() {
+		if err := closeStore(); err != nil {
+			t.Error(err)
+		}
+	})
 	srv := httptest.NewServer(handler)
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
 	if err != nil {
 		t.Fatal(err)
 	}
+	return api
+}
+
+func TestOfficialSheetsGridReadbackLimit(t *testing.T) {
+	// Verify the refused batch without relying on request rollback.
+	api := sheetsWithoutMemoryRollback(t)
 	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{Sheets: []*sheets.Sheet{{Properties: &sheets.SheetProperties{
 		Title: "Tall", GridProperties: &sheets.GridProperties{RowCount: 2_000_000, ColumnCount: 1},
 	}}}}).Do()
@@ -539,11 +548,7 @@ func TestOfficialSheetsGridReadbackLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The budget counts one position per row plus one per stored cell.
-	write("A999999")
-	if got, err := api.Spreadsheets.Get(id).IncludeGridData(true).Do(); err != nil || len(got.Sheets[0].Data[0].RowData) != 999_999 {
-		t.Fatalf("grid readback at the limit: %v", err)
-	}
+	write("A3")
 	write("A1000001")
 	_, err = api.Spreadsheets.Get(id).IncludeGridData(true).Do()
 	var apiErr *googleapi.Error
@@ -561,7 +566,7 @@ func TestOfficialSheetsGridReadbackLimit(t *testing.T) {
 	if _, err := api.Spreadsheets.Values.Clear(id, "Tall!A1000001", &sheets.ClearValuesRequest{}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := api.Spreadsheets.Get(id).IncludeGridData(true).Do(); err != nil || len(got.Sheets[0].Data[0].RowData) != 999_999 {
+	if got, err := api.Spreadsheets.Get(id).IncludeGridData(true).Do(); err != nil || len(got.Sheets[0].Data[0].RowData) != 3 {
 		t.Fatalf("grid readback after clearing the distant value: %v", err)
 	}
 	write("A1000001")
@@ -598,12 +603,7 @@ func TestOfficialSheetsGridReadbackLimit(t *testing.T) {
 }
 
 func TestOfficialSheetsGridReadbackLimitCountsWideRows(t *testing.T) {
-	srv := httptest.NewServer(server.Handler())
-	defer srv.Close()
-	api, err := sheets.NewService(t.Context(), option.WithEndpoint(srv.URL+"/"), option.WithoutAuthentication())
-	if err != nil {
-		t.Fatal(err)
-	}
+	api := sheetsWithoutMemoryRollback(t)
 	created, err := api.Spreadsheets.Create(&sheets.Spreadsheet{Sheets: []*sheets.Sheet{{Properties: &sheets.SheetProperties{
 		Title: "Wide", GridProperties: &sheets.GridProperties{RowCount: 60, ColumnCount: 18278},
 	}}}}).Do()

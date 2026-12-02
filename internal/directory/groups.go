@@ -51,7 +51,7 @@ func (d *Directory) groupsRoute(r *http.Request, path []string) (any, int, error
 			}
 		}
 	}
-	return nil, 0, missing("route not found")
+	return nil, 0, errRouteNotFound
 }
 
 func (d *Directory) insertGroup(r *http.Request) (any, int, error) {
@@ -244,7 +244,7 @@ func (d *Directory) listGroups(r *http.Request) (any, int, error) {
 			continue
 		}
 		if user != nil {
-			if userMembership(group, user) == nil {
+			if memberForOwner(group, user, "user") == nil {
 				continue
 			}
 		}

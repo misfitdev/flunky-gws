@@ -1,0 +1,16 @@
+{
+  "include": [
+    {"suite": "directory", "package": "./internal/directory", "pattern": "^Test"},
+    {"suite": "directory-server", "package": "./internal/server", "pattern": "^(TestOfficialDirectory(GroupsGet|Unmodeled|AndAdminServices|GroupInsert|Fields|ImportedRoot|RootID|EmailOnly)|TestOfficialPartialResponses|TestOfficialUserCreation)"},
+    {"suite": "groups-settings", "package": "./internal/server", "pattern": "^(TestOfficialGroupsSettings|TestSettings)"},
+    {"suite": "reports-and-watches", "package": "./internal/server", "pattern": "^(TestOfficialReports|TestOfficialDirectoryUserAndAliasWatches|TestReports|TestOfficialMemoryWatch)", "required": "^TestOfficialReports,^TestOfficialDirectoryUserAndAliasWatches$,^TestOfficialMemoryWatch"},
+    {"suite": "data-transfer", "package": "./internal/server", "pattern": "^TestOfficialDataTransfer"},
+    {"suite": "cloud-identity", "package": "./internal/server", "pattern": "^TestOfficialCloudIdentity"},
+    {"suite": "sheets", "package": "./internal/server", "pattern": "^(TestOfficialSheets|TestSheets)"},
+    {"suite": "persistence", "package": "./internal/server", "pattern": "^(TestPersistent|TestOfficialWatchEventPayloads|TestSQLite|TestSlowWorkspaceBody|TestWorkspaceResponseWrites)"},
+    {"suite": "recorded-live-contracts", "package": "./cmd/...", "pattern": "^TestOfficial.*RecordedLive", "required": "^TestOfficialDirectoryRecordedLive,^TestOfficialGroupsSettingsRecordedLive,^TestOfficialCloudIdentityRecordedLive"},
+    {"suite": "dwd", "package": "./internal/server", "pattern": "^(TestDWD|TestEnforcing)"},
+    {"suite": "oidc", "package": "./internal/server", "pattern": "^TestOIDC"},
+    {"suite": "organization", "package": "./internal/server", "pattern": "^(TestConfiguredOrganization|TestHealth|TestSDKSuiteAssignment)"}
+  ]
+}

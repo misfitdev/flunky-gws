@@ -38,7 +38,7 @@ func (d *Directory) usersRoute(r *http.Request, path []string) (any, int, error)
 		// Classify unmodeled subresources (tokens, asps, verification codes)
 		// before resolving the user so the status does not depend on state.
 		if len(path) >= 2 && !slices.Contains([]string{"aliases", "photos", "makeAdmin", "signOut"}, path[1]) {
-			return nil, 0, missing("route not found")
+			return nil, 0, errRouteNotFound
 		}
 		user, err := d.lookup("user", path[0])
 		if err != nil {
@@ -86,7 +86,7 @@ func (d *Directory) usersRoute(r *http.Request, path []string) (any, int, error)
 			}
 		}
 	}
-	return nil, 0, missing("route not found")
+	return nil, 0, errRouteNotFound
 }
 
 var userOutputOnly = []string{
@@ -420,17 +420,13 @@ func (d *Directory) deleteUser(user *record) (any, int, error) {
 	user.data["deletionTime"] = now()
 	user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
 	id := str(user.data, "id")
-	// Same-customer groups can hold email-only rows for the primary address
-	// and each alias; other customers reference the user by ID only.
-	// EqualFold matches findMember; lowercasing differs for some Unicode.
-	addresses := append([]string{primaryEmail(user)}, user.aliases...)
-	matches := func(email string) bool {
-		return slices.ContainsFunc(addresses, func(address string) bool { return strings.EqualFold(address, email) })
-	}
 	for _, group := range d.groups {
+		addresses := userMembershipAddresses(group, user)
 		removed := false
 		for key, member := range group.members {
-			if key == id || group.customer == user.customer && str(member.data, "type") == "USER" && matches(str(member.data, "email")) {
+			if key == id || isUserMember(member) && slices.ContainsFunc(addresses, func(address string) bool {
+				return memberEmailMatches(member, address)
+			}) {
 				delete(group.members, key)
 				removed = true
 			}
@@ -679,14 +675,5 @@ func (d *Directory) photoRoute(r *http.Request, user *record) (any, int, error) 
 		delete(user.data, "thumbnailPhotoEtag")
 		return nil, 204, nil
 	}
-	return nil, 0, missing("route not found")
-}
-
-// userMembership falls back to email and alias matches only within the user's
-// customer; other customers' groups reference the user by ID.
-func userMembership(group, user *record) *record {
-	if group.customer == user.customer {
-		return memberForOwner(group, user, "user")
-	}
-	return group.members[str(user.data, "id")]
+	return nil, 0, errRouteNotFound
 }

@@ -84,3 +84,48 @@ func TestRetiredTokensDoNotHoldCapacity(t *testing.T) {
 		t.Fatalf("exchange after import = %q, want success", problem)
 	}
 }
+
+type observingUserStore struct {
+	userStore
+	onLookup func(string)
+}
+
+func (s observingUserStore) OIDCUser(key string) (User, bool) {
+	s.onLookup(key)
+	return s.userStore.OIDCUser(key)
+}
+
+func TestReclaimRetiredKeepsCredentialsIssuedDuringLookup(t *testing.T) {
+	now := time.Now()
+	s := &Server{
+		codes:        map[string]authorizationCode{},
+		accessTokens: map[string]accessToken{"old": {user: User{ID: "old"}, expires: now.Add(time.Hour)}},
+		exchanging:   maxInFlight - 1,
+	}
+	s.store = observingUserStore{userStore{generation: 1}, func(id string) {
+		if id != "old" {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		user := User{ID: "new", Generation: 1}
+		s.codes["new-code"] = authorizationCode{user: user, expires: now.Add(time.Minute)}
+		s.accessTokens["new-token"] = accessToken{user: user, expires: now.Add(time.Hour)}
+		s.exchanging--
+	}}
+	s.reclaimRetired("")
+	if len(s.codes) != 1 || len(s.accessTokens) != 1 || s.accessTokens["new-token"].user.ID != "new" {
+		t.Fatalf("reclamation should only remove the observed old token: codes=%v tokens=%v", s.codes, s.accessTokens)
+	}
+}
+
+func TestRetiredCodesDoNotHoldClientCapacity(t *testing.T) {
+	now := time.Now()
+	s := &Server{store: userStore{generation: 1}, codes: make(map[string]authorizationCode)}
+	for i := 0; i < maxCodesPerClient; i++ {
+		s.codes[fmt.Sprint(i)] = authorizationCode{clientID: "client", user: User{ID: "u"}, expires: now.Add(time.Minute)}
+	}
+	if !s.saveCode("new", authorizationCode{clientID: "client", user: User{ID: "u", Generation: 1}}) {
+		t.Fatal("retired codes exhausted the client's quota")
+	}
+}

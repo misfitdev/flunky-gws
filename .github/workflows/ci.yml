@@ -77,53 +77,29 @@ jobs:
           path: ~/.cache/go-build
           key: go-linux-x64-build-${{ hashFiles('go.mod', 'go.sum', 'cmd/**/*.go', 'internal/**') }}
 
+  sdk-matrix:
+    name: Load SDK suites
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.suites.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: suites
+        run: jq -er '"matrix=" + tojson' .github/sdk-suites.json >> "$GITHUB_OUTPUT"
+
   sdk:
     name: Official Go client / ${{ matrix.suite }}
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    needs: sdk-matrix
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - suite: directory
-            package: ./internal/directory
-            pattern: '^Test'
-          - suite: directory-server
-            package: ./internal/server
-            pattern: '^(TestOfficialDirectory(GroupsGet|Unmodeled|AndAdminServices|GroupInsert|Fields|ImportedRoot|RootID|EmailOnly)|TestOfficialPartialResponses|TestOfficialUserCreation)'
-          - suite: groups-settings
-            package: ./internal/server
-            pattern: '^(TestOfficialGroupsSettings|TestSettings)'
-          - suite: reports-and-watches
-            package: ./internal/server
-            pattern: '^(TestOfficialReports|TestOfficialDirectoryUserAndAliasWatches|TestReports|TestOfficialMemoryWatch)'
-            required: '^TestOfficialReports,^TestOfficialDirectoryUserAndAliasWatches$,^TestOfficialMemoryWatch'
-          - suite: data-transfer
-            package: ./internal/server
-            pattern: '^TestOfficialDataTransfer'
-          - suite: cloud-identity
-            package: ./internal/server
-            pattern: '^TestOfficialCloudIdentity'
-          - suite: sheets
-            package: ./internal/server
-            pattern: '^(TestOfficialSheets|TestSheets)'
-          - suite: persistence
-            package: ./internal/server
-            pattern: '^(TestPersistent|TestOfficialWatchEventPayloads|TestSQLite|TestSlowWorkspaceBody|TestWorkspaceResponseWrites)'
-          - suite: recorded-live-contracts
-            package: ./cmd/...
-            pattern: '^TestOfficial.*RecordedLive'
-            required: '^TestOfficialDirectoryRecordedLive,^TestOfficialGroupsSettingsRecordedLive,^TestOfficialCloudIdentityRecordedLive'
-          - suite: dwd
-            package: ./internal/server
-            pattern: '^(TestDWD|TestEnforcing)'
-          - suite: oidc
-            package: ./internal/server
-            pattern: '^TestOIDC'
-          - suite: organization
-            package: ./internal/server
-            pattern: '^(TestConfiguredOrganization|TestHealth)'
+      matrix: ${{ fromJSON(needs.sdk-matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

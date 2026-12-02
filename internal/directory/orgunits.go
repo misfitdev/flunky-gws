@@ -10,7 +10,7 @@ func (d *Directory) orgUnitsRoute(r *http.Request, path []string) (any, int, err
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(path) < 2 || path[1] != "orgunits" {
-		return nil, 0, missing("route not found")
+		return nil, 0, errRouteNotFound
 	}
 	customerID := path[0]
 	if customerID == "my_customer" {
@@ -61,7 +61,7 @@ func (d *Directory) orgUnitsRoute(r *http.Request, path []string) (any, int, err
 		}
 		return d.deleteOrgUnit(customerID, unitPath)
 	}
-	return nil, 0, missing("route not found")
+	return nil, 0, errRouteNotFound
 }
 
 func cleanOrgPath(path string) string {

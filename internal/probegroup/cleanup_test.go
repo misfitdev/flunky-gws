@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	directory "google.golang.org/api/admin/directory/v1"
@@ -140,8 +142,6 @@ func TestCreateOutcomeUnknown(t *testing.T) {
 }
 
 func TestDeleteUnconfirmedWaitsForLatePropagation(t *testing.T) {
-	UnconfirmedRetryInterval = 10 * time.Millisecond
-	t.Cleanup(func() { UnconfirmedRetryInterval = 2 * time.Second })
 	var lookups, deletes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -177,48 +177,44 @@ func TestDeleteUnconfirmedWaitsForLatePropagation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := DeleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0); err != nil || deletes.Load() != 1 {
+	if err := deleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0, 10*time.Millisecond); err != nil || deletes.Load() != 1 {
 		t.Fatalf("late-visible group: err=%v deletes=%d", err, deletes.Load())
 	}
 }
 
-func TestDeleteUnconfirmedDoesNotStartDeleteItCannotFinish(t *testing.T) {
-	UnconfirmedRetryInterval = 10 * time.Millisecond
-	t.Cleanup(func() { UnconfirmedRetryInterval = 2 * time.Second })
-	start := time.Now()
-	var deletes atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/probe@example.test":
-			// Visible only in the last 15% of the budget, too late to verify
-			// and delete it before the deadline.
-			if time.Since(start) < 850*time.Millisecond {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusNotFound)
-				fmt.Fprint(w, `{"error":{"code":404,"message":"not found"}}`)
-				return
+type cleanupTransport func(*http.Request) (*http.Response, error)
+
+func (f cleanupTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDeleteUnconfirmedReservesDeletionTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deletes := 0
+		transport := cleanupTransport(func(r *http.Request) (*http.Response, error) {
+			delay := 100 * time.Millisecond
+			if strings.HasSuffix(r.URL.Path, "/probe@example.test") {
+				delay = 850 * time.Millisecond
 			}
-			fmt.Fprint(w, `{"id":"g1","email":"probe@example.test","name":"probe-run"}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/admin/directory/v1/groups/g1":
-			time.Sleep(100 * time.Millisecond)
-			fmt.Fprint(w, `{"id":"g1","email":"probe@example.test","name":"probe-run"}`)
-		case r.Method == http.MethodDelete && r.URL.Path == "/admin/directory/v1/groups/g1":
-			deletes.Add(1)
-			time.Sleep(100 * time.Millisecond)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			http.NotFound(w, r)
+			if r.Method == http.MethodDelete {
+				deletes++
+			}
+			if err := Wait(r.Context(), delay); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
+				`{"id":"g1","email":"probe@example.test","name":"probe-run"}`,
+			))}, nil
+		})
+		api, err := directory.NewService(t.Context(), option.WithHTTPClient(&http.Client{Transport: transport}))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}))
-	defer srv.Close()
-	api, err := directory.NewService(t.Context(), option.WithoutAuthentication(), option.WithEndpoint(srv.URL+"/"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithDeadline(t.Context(), start.Add(time.Second))
-	defer cancel()
-	err = DeleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0)
-	if err == nil || !strings.Contains(err.Error(), "verify it manually") || deletes.Load() != 0 {
-		t.Fatalf("err=%v deletes=%d, want a manual-verification report and no half-finished delete", err, deletes.Load())
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err = DeleteUnconfirmed(ctx, api, "probe@example.test", "probe-run", 0)
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "verify it manually") || deletes != 0 {
+			t.Fatalf("err=%v deletes=%d, want a manual-verification report before deletion", err, deletes)
+		}
+	})
 }

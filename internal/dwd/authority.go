@@ -56,11 +56,9 @@ type Authority struct {
 
 	// The Workspace request lock serializes token issuance, authorization,
 	// directory changes, and grant updates. No bearer is stored on disk.
-	grants   map[string]registeredGrant
-	accounts map[string]string
-	tokens   map[[32]byte]accessToken
-	// exchanged maps an assertion hash to the bearer it produced. Holding the
-	// bearer here exposes nothing beyond the assertion that already yields it.
+	grants    map[string]registeredGrant
+	accounts  map[string]string
+	tokens    map[[32]byte]accessToken
 	exchanged map[[32]byte]exchangedAssertion
 }
 
@@ -69,10 +67,10 @@ type exchangedAssertion struct {
 	tokenHash [32]byte
 }
 
-// current reports whether the token was issued under the subject's present
-// identity: same primary email, credential epoch, and state generation.
-func (t accessToken) current(subject Subject) bool {
-	return subject.Email == t.PrimaryEmail && subject.Epoch == t.SubjectEpoch && subject.Generation == t.Generation
+func (a *Authority) currentSubject(token accessToken) (Subject, bool) {
+	subject, active := a.store.DWDSubject(token.SubjectID)
+	return subject, active && subject.Email == token.PrimaryEmail &&
+		subject.Epoch == token.SubjectEpoch && subject.Generation == token.Generation
 }
 
 type accessToken struct {
@@ -137,8 +135,8 @@ func (a *Authority) Authorize(w http.ResponseWriter, r *http.Request) bool {
 		bearerError(w, http.StatusUnauthorized, "Invalid or missing delegated access token")
 		return false
 	}
-	subject, active := a.store.DWDSubject(token.SubjectID)
-	if !active || !token.current(subject) {
+	subject, current := a.currentSubject(token)
+	if !current {
 		delete(a.tokens, hash)
 		bearerError(w, http.StatusUnauthorized, "Delegated subject is unavailable")
 		return false
@@ -182,8 +180,7 @@ func (a *Authority) issue(subject Subject, clientID string, scopes []string, now
 				delete(a.tokens, hash)
 				continue
 			}
-			current, active := a.store.DWDSubject(token.SubjectID)
-			if !active || !token.current(current) {
+			if _, current := a.currentSubject(token); !current {
 				delete(a.tokens, hash)
 				continue
 			}

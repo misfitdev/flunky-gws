@@ -39,12 +39,12 @@ func TestLegacyPersistedStateOpensButStrictImportRejects(t *testing.T) {
 	if err := validateSnapshot(legacy, "example.test", true); err == nil {
 		t.Fatal("strict import accepted legacy state")
 	}
-	store.mu.Lock()
-	err = store.restoreLocked(legacy, false)
-	store.mu.Unlock()
-	if err != nil {
+	if err := validateSnapshot(legacy, "example.test", false); err != nil {
 		t.Fatal(err)
 	}
+	store.mu.Lock()
+	store.restoreSnapshotLocked(legacy, false)
+	store.mu.Unlock()
 	encoded, err := store.encodeState()
 	if err != nil {
 		t.Fatal(err)
