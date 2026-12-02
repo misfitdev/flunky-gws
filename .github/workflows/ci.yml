@@ -91,14 +91,14 @@ jobs:
             pattern: '^Test'
           - suite: directory-server
             package: ./internal/server
-            pattern: '^(TestOfficialDirectory|TestOfficialPartialResponses|TestOfficialUserCreation)'
+            pattern: '^(TestOfficialDirectory(GroupsGet|Unmodeled|AndAdminServices|GroupInsert|Fields|ImportedRoot|RootID|EmailOnly)|TestOfficialPartialResponses|TestOfficialUserCreation)'
           - suite: groups-settings
             package: ./internal/server
             pattern: '^(TestOfficialGroupsSettings|TestSettings)'
           - suite: reports-and-watches
             package: ./internal/server
             pattern: '^(TestOfficialReports|TestOfficialDirectoryUserAndAliasWatches|TestReports|TestOfficialMemoryWatch)'
-            required: '^TestOfficialReports,^TestOfficialDirectoryUserAndAliasWatches$'
+            required: '^TestOfficialReports,^TestOfficialDirectoryUserAndAliasWatches$,^TestOfficialMemoryWatch'
           - suite: data-transfer
             package: ./internal/server
             pattern: '^TestOfficialDataTransfer'

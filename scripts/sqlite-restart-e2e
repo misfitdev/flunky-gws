@@ -53,7 +53,7 @@ def main():
             run("up", "-d", "--build", "--wait", "--wait-timeout", "120", "floci-gws", timeout=600)
             created = request("POST", base() + "/admin/directory/v1/groups", {"email": GROUP, "name": "Persistent"})
             run("kill", "floci-gws", timeout=30)
-            run("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "floci-gws")
+            run("up", "-d", "--no-build", "--wait", "--wait-timeout", "120", "floci-gws", timeout=180)
             read = request("GET", base() + "/admin/directory/v1/groups/" + urllib.parse.quote(created["id"], safe=""))
             if read.get("id") != created["id"] or read.get("email") != GROUP:
                 raise RuntimeError(f"group after forced restart: {read}")
