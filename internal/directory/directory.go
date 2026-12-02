@@ -60,29 +60,32 @@ type Directory struct {
 	// not part of snapshots, so an import cannot rewind it; delegated tokens
 	// bind to it because an import can restore an older credentialEpoch.
 	importGeneration uint64
-	deliveryStop     chan struct{}
-	deliveryDone     chan struct{}
-	processLock      io.Closer
-	storageErr       error
-	closeOnce        sync.Once
-	closeErr         error
-	next             uint64
-	primary          string
-	configured       string
-	groups           map[string]*record
-	users            map[string]*record
-	emails           map[string]ref
-	orgUnits         map[string]map[string]*record
-	activities       []auditRecord
-	auditSeq         uint64
-	transfers        map[string]object
-	driveFiles       map[string]object
-	calendarEvents   map[string]object
-	spreadsheets     map[string]*spreadsheetRecord
-	watches          map[string]*watchRegistration
-	watchWorkers     sync.WaitGroup
-	watchesClosed    bool
-	deliveryClient   *http.Client
+	// importPending defers the importGeneration increment until the request
+	// that imported state commits; a failed import must not revoke tokens.
+	importPending  bool
+	deliveryStop   chan struct{}
+	deliveryDone   chan struct{}
+	processLock    io.Closer
+	storageErr     error
+	closeOnce      sync.Once
+	closeErr       error
+	next           uint64
+	primary        string
+	configured     string
+	groups         map[string]*record
+	users          map[string]*record
+	emails         map[string]ref
+	orgUnits       map[string]map[string]*record
+	activities     []auditRecord
+	auditSeq       uint64
+	transfers      map[string]object
+	driveFiles     map[string]object
+	calendarEvents map[string]object
+	spreadsheets   map[string]*spreadsheetRecord
+	watches        map[string]*watchRegistration
+	watchWorkers   sync.WaitGroup
+	watchesClosed  bool
+	deliveryClient *http.Client
 }
 
 func New() *Directory {

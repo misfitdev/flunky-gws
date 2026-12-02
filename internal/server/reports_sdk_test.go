@@ -1,8 +1,11 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -113,7 +116,27 @@ func TestOfficialReportsPageTokenStableAcrossNewActivity(t *testing.T) {
 	_, err = api.Activities.List("all", "admin").PageToken("Mg").Do()
 	wantErrorCode(t, err, http.StatusBadRequest)
 	// A well-formed cursor that names no activity in this history.
-	_, err = api.Activities.List("all", "admin").PageToken(base64.RawURLEncoding.EncodeToString([]byte("after:999999"))).Do()
+	_, err = api.Activities.List("all", "admin").PageToken(base64.RawURLEncoding.EncodeToString([]byte("after:999999:0"))).Do()
+	wantErrorCode(t, err, http.StatusBadRequest)
+	// After a reset rewinds the audit sequence, a token whose sequence is
+	// reused by a different activity must not continue into the new history.
+	first, err := api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).Do()
+	if err != nil || first.NextPageToken == "" {
+		t.Fatalf("first page: %#v (%v)", first, err)
+	}
+	state := fixtureRequest(t, http.MethodGet, srv.URL+"/_floci/state", nil)
+	state["activities"], state["auditSeq"], state["groups"], state["emails"] = []any{}, 0, map[string]any{}, map[string]any{}
+	raw, _ := json.Marshal(state)
+	resp, err := http.Post(srv.URL+"/_floci/state?reset=true", "application/json", bytes.NewReader(raw))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("reset import: %v %s", err, body)
+	}
+	resp.Body.Close()
+	for _, name := range []string{"r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"} {
+		create(name)
+	}
+	_, err = api.Activities.List("all", "admin").EventName("CREATE_GROUP").MaxResults(1).PageToken(first.NextPageToken).Do()
 	wantErrorCode(t, err, http.StatusBadRequest)
 	_, err = api.Activities.List("all", "admin").DeviceFilter(`deviceType="ANDROID"`).Do()
 	wantErrorCode(t, err, http.StatusNotImplemented)

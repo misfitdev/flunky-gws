@@ -151,3 +151,34 @@ func TestMemoryStateImportRebuildsMatchingWatch(t *testing.T) {
 		t.Fatalf("imported channel = %v", replaced.channel)
 	}
 }
+
+func TestFailedStateImportDoesNotAdvanceImportGeneration(t *testing.T) {
+	store, err := NewForDomain("example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := store.encodeState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot stateSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	importThen := func(status int) {
+		store.PersistedHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := store.importState(r, snapshot); err != nil {
+				t.Fatal(err)
+			}
+			w.WriteHeader(status)
+		})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/_floci/state?reset=true", nil))
+	}
+	importThen(http.StatusInternalServerError)
+	if store.importGeneration != 0 || store.importPending {
+		t.Fatalf("failed import advanced generation to %d (pending %v)", store.importGeneration, store.importPending)
+	}
+	importThen(http.StatusOK)
+	if store.importGeneration != 1 || store.importPending {
+		t.Fatalf("committed import generation = %d (pending %v)", store.importGeneration, store.importPending)
+	}
+}

@@ -443,7 +443,11 @@ func TestOfficialMemoryWatchSurvivesFailedWritesDuringDelivery(t *testing.T) {
 	if _, err := api.Users.Watch(&directory.Channel{Id: "busy", Type: "web_hook", Address: callback.URL}).Do(); err != nil {
 		t.Fatal(err)
 	}
-	<-failedFirst
+	select {
+	case <-failedFirst:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no sync notice delivered")
+	}
 	// Each rejected insert rolls state back while the worker waits to retry.
 	for i := range 20 {
 		_, err := api.Users.Insert(&directory.User{PrimaryEmail: fmt.Sprintf("bad%d@example.test", i)}).Do()

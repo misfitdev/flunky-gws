@@ -65,10 +65,8 @@ func Selects(r *http.Request, path ...string) bool {
 		if selected.leaf {
 			return true
 		}
-		next := selected.fields[name]
-		if next == nil {
-			next = selected.fields["*"]
-		}
+		// Match project, which unions the wildcard with the named branch.
+		next := union(selected.fields["*"], selected.fields[name])
 		if next == nil {
 			return false
 		}
@@ -85,7 +83,19 @@ func Documented(method, escapedPath string) bool {
 	if loadErr != nil {
 		return false
 	}
-	escapedPath = strings.TrimRight(escapedPath, "/")
+	// The Directory dispatcher decodes each segment before routing, so match
+	// decoded literals. A segment that decodes to "/" cannot match a literal.
+	segments := strings.Split(strings.TrimRight(escapedPath, "/"), "/")
+	for i, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil {
+			return false
+		}
+		if !strings.Contains(decoded, "/") {
+			segments[i] = url.PathEscape(decoded)
+		}
+	}
+	escapedPath = strings.Join(segments, "/")
 	for _, route := range contractData.Routes {
 		if route.Method == method && route.pattern.MatchString(escapedPath) {
 			return true

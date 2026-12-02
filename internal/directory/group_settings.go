@@ -60,6 +60,10 @@ func (d *Directory) serveSettingsLocked(w http.ResponseWriter, r *http.Request) 
 		writeError(w, bad("Missing/Invalid attribute value: id"))
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodPatch && r.Method != http.MethodPut {
+		writeError(w, missing("route not found"))
+		return
+	}
 	// Discovery defaults alt to atom, but the generated client always sends
 	// json. Requests that omit alt therefore still receive JSON here.
 	if err := responseFormat(r, "atom"); err != nil {

@@ -124,6 +124,9 @@ func TestOfficialDirectoryAndAdminServicesRejectNonJSONResponseFormats(t *testin
 		{http.MethodPost, "/admin/directory/v1/groups?alt=%ZZ", `{"email":"alt@example.test","name":"Alt"}`, http.StatusBadRequest},
 		{http.MethodPost, "/admin/datatransfer/v1/transfers?prettyPrint=%ZZ", `{}`, http.StatusBadRequest},
 		{http.MethodGet, "/admin/directory/v1/groups?domain=example.test&unrelated=%ZZ", "", http.StatusOK},
+		{http.MethodPost, "/admin/directory_v1/channels/stop?prettyPrint=maybe", `{"id":"c","resourceId":"r"}`, http.StatusBadRequest},
+		{http.MethodPost, "/groups/v1/groups/alt@example.test?alt=atom", "", http.StatusNotFound},
+		{http.MethodGet, "/admin/directory/v1/customer/my_customer/%72oles", "", http.StatusNotImplemented},
 		{http.MethodGet, "/admin/reports/v1/activity/users/all/applications/admin?deviceFilter=&deviceFilter=x", "", http.StatusNotImplemented},
 	} {
 		req, err := http.NewRequest(test.method, srv.URL+test.path, strings.NewReader(test.body))

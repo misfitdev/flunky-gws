@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -77,4 +78,23 @@ func FuzzFieldSelectors(f *testing.F) {
 		}
 		_ = project(map[string]any{"spreadsheetId": "id", "sheets": []any{map[string]any{"properties": map[string]any{"title": "Data", "sheetId": float64(0)}}}}, selection)
 	})
+}
+
+func TestSelectsMatchesProjectionWildcardUnion(t *testing.T) {
+	for _, tc := range []struct {
+		mask string
+		want bool
+	}{
+		{"", true},
+		{"spreadsheetId", false},
+		{"sheets(properties)", false},
+		{"sheets(data)", true},
+		{"*,sheets(properties)", true},
+		{"sheets(*)", true},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/v4/spreadsheets/1?fields="+url.QueryEscape(tc.mask), nil)
+		if got := Selects(r, "sheets", "data"); got != tc.want {
+			t.Errorf("Selects(%q) = %v, want %v", tc.mask, got, tc.want)
+		}
+	}
 }

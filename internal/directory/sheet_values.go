@@ -494,6 +494,15 @@ func populatedRows(grid [][]any) [][]any {
 	return nil
 }
 
+// populatedCells drops trailing nil cells, which values.clear leaves behind.
+func populatedCells(cells []any) []any {
+	last := len(cells) - 1
+	for last >= 0 && cells[last] == nil {
+		last--
+	}
+	return cells[:last+1]
+}
+
 func (s *spreadsheetRecord) responseWithGrid() (object, error) {
 	total := 0
 	for _, tab := range s.tabs {
@@ -501,7 +510,7 @@ func (s *spreadsheetRecord) responseWithGrid() (object, error) {
 			continue
 		}
 		for _, cells := range populatedRows(tab.grid) {
-			total += 1 + len(cells)
+			total += 1 + len(populatedCells(cells))
 		}
 	}
 	if total > maxGridReadbackPositions {
@@ -521,6 +530,7 @@ func (s *spreadsheetRecord) responseWithGrid() (object, error) {
 		}{}
 		rowData := make([]any, len(grid))
 		for row, cells := range grid {
+			cells = populatedCells(cells)
 			if len(cells) == 0 {
 				rowData[row] = emptyRow
 				continue

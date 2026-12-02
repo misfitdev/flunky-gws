@@ -72,6 +72,7 @@ func (d *Directory) oidcUser(user *record) (oidc.User, bool) {
 	name, _ := user.data["name"].(map[string]any)
 	return oidc.User{
 		ID: str(user.data, "id"), Email: str(user.data, "primaryEmail"),
+		Epoch: user.credentialEpoch, Generation: d.importGeneration,
 		Name: str(name, "fullName"), GivenName: str(name, "givenName"), FamilyName: str(name, "familyName"),
 	}, true
 }

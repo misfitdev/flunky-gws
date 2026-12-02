@@ -158,8 +158,8 @@ func (d *Directory) snapshotLocked() stateSnapshot {
 	return s
 }
 
-func (d *Directory) restoreLocked(s stateSnapshot) error {
-	if err := validateSnapshot(s, d.configured); err != nil {
+func (d *Directory) restoreLocked(s stateSnapshot, strict bool) error {
+	if err := validateSnapshot(s, d.configured, strict); err != nil {
 		return err
 	}
 	d.restoreSnapshotLocked(s, false)
@@ -170,6 +170,7 @@ func (d *Directory) restoreLocked(s stateSnapshot) error {
 // snapshots this process encoded itself. rollback keeps live memory watches
 // whose registration is unchanged; any other restore rebuilds them.
 func (d *Directory) restoreSnapshotLocked(s stateSnapshot, rollback bool) {
+	d.importPending = false
 	d.next, d.primary, d.auditSeq = s.Next, s.Primary, s.AuditSeq
 	d.groups = make(map[string]*record, len(s.Groups))
 	d.users = make(map[string]*record, len(s.Users))
@@ -248,7 +249,10 @@ func (d *Directory) restoreSnapshotLocked(s stateSnapshot, rollback bool) {
 	d.resetOutbox = false
 }
 
-func validateSnapshot(s stateSnapshot, organization string) error {
+// validateSnapshot checks storage invariants. strict adds rules introduced for
+// POST /_floci/state; earlier releases persisted state that fails them, so
+// startup, migration, and commits of loaded state apply only the base rules.
+func validateSnapshot(s stateSnapshot, organization string, strict bool) error {
 	if s.Next > math.MaxInt64 || s.AuditSeq > math.MaxInt64 {
 		return errors.New("state counter exceeds storage range")
 	}
@@ -369,13 +373,13 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 			markID(id)
 		}
 		for path, unit := range units {
-			if parent := str(unit.Data, "parentOrgUnitId"); parent != "" && !ids[parent] {
+			if parent := str(unit.Data, "parentOrgUnitId"); strict && parent != "" && !ids[parent] {
 				return fmt.Errorf("organizational unit %q has a missing parent; omit parentOrgUnitId for top-level units", path)
 			}
 		}
 	}
 	for id, user := range s.Users {
-		if path := str(user.Data, "orgUnitPath"); !user.Deleted && path != "" && path != "/" && s.OrgUnits[user.Customer][path] == nil {
+		if path := str(user.Data, "orgUnitPath"); strict && !user.Deleted && path != "" && path != "/" && s.OrgUnits[user.Customer][path] == nil {
 			return fmt.Errorf("user %q organizational unit is missing", id)
 		}
 	}
@@ -388,7 +392,8 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 		}
 		target, err := url.Parse(str(watch.Channel, "address"))
 		token, _ := watch.Channel["token"].(string)
-		if str(watch.Channel, "id") != id || id == "" || len(id) > 64 || !channelHeaderValue(id) || len(token) > 256 || !channelHeaderValue(token) || err != nil || !callback.Allowed(target) {
+		headers := !strict || channelHeaderValue(id) && len(token) <= 256 && channelHeaderValue(token)
+		if str(watch.Channel, "id") != id || id == "" || len(id) > 64 || !headers || err != nil || !callback.Allowed(target) {
 			return fmt.Errorf("invalid channel relationship %q", id)
 		}
 		if watch.Kind != "reports" && watch.Kind != "users" && watch.Kind != "aliases" {
@@ -414,7 +419,7 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 	for _, items := range []map[string]object{s.DriveFiles, s.CalendarEvents} {
 		for id, item := range items {
 			markID(id)
-			if item == nil || str(item, "id") != id || s.Users[str(item, "ownerUserId")] == nil {
+			if item == nil || strict && str(item, "id") != id || s.Users[str(item, "ownerUserId")] == nil {
 				return errors.New("missing fixture owner")
 			}
 		}
@@ -439,7 +444,7 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 		return "", true
 	}
 	for id, file := range s.DriveFiles {
-		if key, ok := boolFields(file, []string{"shared"}, []string{"failTransfer"}); !ok {
+		if key, ok := boolFields(file, []string{"shared"}, []string{"failTransfer"}); strict && !ok {
 			return fmt.Errorf("drive file %q has an invalid %s", id, key)
 		}
 	}
@@ -447,7 +452,7 @@ func validateSnapshot(s stateSnapshot, organization string) error {
 		if _, err := time.Parse(time.RFC3339, str(event, "startTime")); err != nil {
 			return fmt.Errorf("calendar event %q has an invalid startTime", id)
 		}
-		if key, ok := boolFields(event, []string{"private", "primaryCalendar", "hasGuestOrResource"}, []string{"hasResource", "resourceReleased", "failTransfer"}); !ok {
+		if key, ok := boolFields(event, []string{"private", "primaryCalendar", "hasGuestOrResource"}, []string{"hasResource", "resourceReleased", "failTransfer"}); strict && !ok {
 			return fmt.Errorf("calendar event %q has an invalid %s", id, key)
 		}
 	}
@@ -632,7 +637,7 @@ func (d *Directory) initializeSQLite(ctx context.Context, path string) error {
 		if snapshot.Organization != d.configured {
 			return errors.New("database belongs to another organization")
 		}
-		if err := d.restoreLocked(snapshot); err != nil {
+		if err := d.restoreLocked(snapshot, false); err != nil {
 			return err
 		}
 	case !errors.Is(err, sql.ErrNoRows):
@@ -743,7 +748,7 @@ func migrateRecords(ctx context.Context, db *sql.DB, version int) error {
 			rows.Close()
 			return err
 		}
-		if err := validateSnapshot(snapshot, org); err != nil {
+		if err := validateSnapshot(snapshot, org, false); err != nil {
 			rows.Close()
 			return err
 		}
@@ -916,6 +921,7 @@ func (d *Directory) serveWorkspace(w *responseBuffer, r *http.Request, next http
 			d.deliverMemoryLocked(notice)
 		}
 	}
+	d.publishImportLocked(true)
 	d.pending = nil
 	d.resetOutbox = false
 	d.mu.Unlock()
@@ -1128,11 +1134,15 @@ func (d *Directory) importState(r *http.Request, s stateSnapshot) error {
 	if !empty && r.URL.Query().Get("reset") != "true" {
 		return conflict("state is not empty; use reset=true")
 	}
-	if err := d.restoreLocked(s); err != nil {
+	if err := d.restoreLocked(s, true); err != nil {
 		return bad(err.Error())
 	}
 	d.resetOutbox = true
-	d.importGeneration++
+	if d.inRequest {
+		d.importPending = true
+	} else {
+		d.importGeneration++
+	}
 	return nil
 }
 
@@ -1151,9 +1161,19 @@ func (d *Directory) serveWithoutSnapshot(w *responseBuffer, r *http.Request, nex
 				d.deliverMemoryLocked(notice)
 			}
 		}
+		d.publishImportLocked(succeeded)
 		d.pending = nil
 		d.inRequest = false
 	}()
 	next.ServeHTTP(w, r)
 	succeeded = w.status < 400
+}
+
+// publishImportLocked applies or discards a staged state import at the end of
+// a request.
+func (d *Directory) publishImportLocked(committed bool) {
+	if committed && d.importPending {
+		d.importGeneration++
+	}
+	d.importPending = false
 }

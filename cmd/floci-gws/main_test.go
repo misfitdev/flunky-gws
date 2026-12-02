@@ -148,6 +148,9 @@ func TestListenerFailureDrainsActiveRequest(t *testing.T) {
 
 func TestRunRejectsInvalidMemoryRollback(t *testing.T) {
 	t.Setenv("FLOCI_GWS_AUTH_MODE", "local")
+	t.Setenv("FLOCI_GWS_DWD_TOKEN_URL", "")
+	t.Setenv("FLOCI_GWS_DWD_ADMIN_TOKEN", "")
+	t.Setenv("FLOCI_GWS_STORAGE_MODE", "memory")
 	t.Setenv("FLOCI_GWS_DOMAIN", "example.test")
 	t.Setenv("FLOCI_GWS_MEMORY_ROLLBACK", "maybe")
 	if err := run(); err == nil || !strings.Contains(err.Error(), "FLOCI_GWS_MEMORY_ROLLBACK") {

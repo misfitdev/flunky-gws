@@ -484,7 +484,10 @@ func TestDWDAssertionReplayReturnsSameBearerWithoutUsingQuota(t *testing.T) {
 		_ = json.Unmarshal([]byte(raw), &body)
 		return status, body
 	}
-	replayed := assertion(time.Now())
+	// Distinct iat values keep the fresh assertion's bytes different even if
+	// the replays below take less than a second.
+	base := time.Now()
+	replayed := assertion(base)
 	status, first := exchange(replayed)
 	if status != http.StatusOK || first["access_token"] == nil {
 		t.Fatalf("first exchange: %d %v", status, first)
@@ -496,7 +499,7 @@ func TestDWDAssertionReplayReturnsSameBearerWithoutUsingQuota(t *testing.T) {
 			t.Fatalf("replay %d: %d %v", i, status, again)
 		}
 	}
-	status, fresh := exchange(assertion(time.Now().Add(-time.Second)))
+	status, fresh := exchange(assertion(base.Add(-time.Second)))
 	if status != http.StatusOK || fresh["access_token"] == first["access_token"] {
 		t.Fatalf("fresh assertion after replays: %d %v", status, fresh)
 	}

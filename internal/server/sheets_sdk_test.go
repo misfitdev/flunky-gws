@@ -622,4 +622,21 @@ func TestOfficialSheetsGridReadbackLimitCountsWideRows(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusNotImplemented {
 		t.Fatalf("wide grid readback over the limit: %v", err)
 	}
+	// Clearing the distant column while column A keeps values shrinks each row.
+	if _, err := api.Spreadsheets.Values.Update(created.SpreadsheetId, "Wide!A1:A55", &sheets.ValueRange{Values: func() [][]any {
+		rows := make([][]any, 55)
+		for i := range rows {
+			rows[i] = []any{"a"}
+		}
+		return rows
+	}()}).ValueInputOption("RAW").Do(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Spreadsheets.Values.Clear(created.SpreadsheetId, "Wide!ZZZ1:ZZZ55", &sheets.ClearValuesRequest{}).Do(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := api.Spreadsheets.Get(created.SpreadsheetId).IncludeGridData(true).Do()
+	if err != nil || len(got.Sheets[0].Data[0].RowData) != 55 || len(got.Sheets[0].Data[0].RowData[0].Values) != 1 {
+		t.Fatalf("grid readback after clearing the distant column: %v", err)
+	}
 }

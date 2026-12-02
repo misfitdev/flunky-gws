@@ -419,13 +419,20 @@ func (d *Directory) deleteUser(user *record) (any, int, error) {
 	user.credentialEpoch++
 	user.data["deletionTime"] = now()
 	user.data["etag"] = etag(str(user.data, "id"), d.idRevision())
+	id := str(user.data, "id")
+	// Same-customer groups can hold email-only rows for the primary address
+	// and each alias; other customers reference the user by ID only.
+	addresses := map[string]bool{strings.ToLower(primaryEmail(user)): true}
+	for _, alias := range user.aliases {
+		addresses[strings.ToLower(alias)] = true
+	}
 	for _, group := range d.groups {
-		// A group can hold several email-only rows for the same person, for
-		// example one for the primary address and one for a later alias.
 		removed := false
-		for member := userMembership(group, user); member != nil; member = userMembership(group, user) {
-			delete(group.members, str(member.data, "id"))
-			removed = true
+		for key, member := range group.members {
+			if key == id || group.customer == user.customer && str(member.data, "type") == "USER" && addresses[strings.ToLower(str(member.data, "email"))] {
+				delete(group.members, key)
+				removed = true
+			}
 		}
 		if removed {
 			d.refreshCount(group)

@@ -485,3 +485,35 @@ func TestOIDCPersistedCallbackRespectsCurrentPolicy(t *testing.T) {
 		t.Fatal("still-allowed callback failed after reopen")
 	}
 }
+
+func TestOIDCStateImportRevokesEarlierBearers(t *testing.T) {
+	test := newOIDCTestServer(t, "")
+	dir, provider, config := test.setup(t)
+	oidcUser(t, dir, oidcEmail, false)
+	signIn := func() *oauth2.Token {
+		t.Helper()
+		verifier := oauth2.GenerateVerifier()
+		code := oidcRedirect(t, http.MethodGet, config.AuthCodeURL("s", oauth2.SetAuthURLParam("login_hint", oidcEmail), oauth2.S256ChallengeOption(verifier)), nil).Get("code")
+		token, err := config.Exchange(t.Context(), code, oauth2.VerifierOption(verifier))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	old := signIn()
+	// The import keeps the same user ID and email, so only the state
+	// generation distinguishes the old bearer.
+	status, _, snapshot := oidcRequest(t, http.MethodGet, test.URL+"/_floci/state", nil, "", "")
+	if status != http.StatusOK {
+		t.Fatalf("export state: %d", status)
+	}
+	if status, _, body := oidcRequest(t, http.MethodPost, test.URL+"/_floci/state?reset=true", strings.NewReader(snapshot), "application/json", ""); status != http.StatusOK {
+		t.Fatalf("import state: %d %s", status, body)
+	}
+	if _, err := provider.UserInfo(t.Context(), oauth2.StaticTokenSource(old)); err == nil {
+		t.Fatal("UserInfo accepted a bearer issued before the state import")
+	}
+	if _, err := provider.UserInfo(t.Context(), oauth2.StaticTokenSource(signIn())); err != nil {
+		t.Fatalf("UserInfo with a bearer issued after the import: %v", err)
+	}
+}

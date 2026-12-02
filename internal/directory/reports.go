@@ -458,6 +458,10 @@ func (d *Directory) serveDirectoryChannelsStopLocked(w http.ResponseWriter, r *h
 		writeError(w, missing("route not found"))
 		return
 	}
+	if err := responseFormat(r, "media", "proto"); err != nil {
+		writeError(w, err)
+		return
+	}
 	_, status, err := d.stopChannel(r, "directory")
 	if err != nil {
 		writeError(w, err)
@@ -503,39 +507,38 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 		}
 		limit = parsed
 	}
-	// The token is the uniqueQualifier of the last returned activity. The
-	// prefix rejects offset tokens issued by earlier emulator versions.
-	var cursor uint64
+	// The token names the last returned activity by sequence and recorded
+	// time. A reset or import can reuse a sequence, so both must match an
+	// activity in the current log; the prefix rejects older offset tokens.
+	next := len(d.activities) - 1
 	if token := q.Get("pageToken"); token != "" {
 		decoded, err := base64.RawURLEncoding.DecodeString(token)
 		if err != nil {
 			return nil, 0, bad("invalid pageToken")
 		}
 		raw, ok := strings.CutPrefix(string(decoded), "after:")
-		if !ok {
+		sequence, at, hasTime := strings.Cut(raw, ":")
+		if !ok || !hasTime {
 			return nil, 0, bad("invalid pageToken")
 		}
-		cursor, err = strconv.ParseUint(raw, 10, 64)
+		cursor, err := strconv.ParseUint(sequence, 10, 64)
 		if err != nil || cursor == 0 {
 			return nil, 0, bad("invalid pageToken")
 		}
-		// Activities are never pruned, so a cursor missing from the ordered
-		// log came from different state, such as before a reset or import.
-		if _, found := slices.BinarySearchFunc(d.activities, cursor, func(a auditRecord, target uint64) int {
+		index, found := slices.BinarySearchFunc(d.activities, cursor, func(a auditRecord, target uint64) int {
 			return cmp.Compare(a.sequence, target)
-		}); !found {
+		})
+		if !found || strconv.FormatInt(d.activities[index].at.UnixNano(), 10) != at {
 			return nil, 0, bad("invalid pageToken")
 		}
+		next = index - 1
 	}
 	items := make([]object, 0, min(limit, len(d.activities)))
 	hasMore := false
-	var last uint64
+	var last *auditRecord
 	customerID, event := q.Get("customerId"), q.Get("eventName")
-	for i := len(d.activities) - 1; i >= 0; i-- {
+	for i := next; i >= 0; i-- {
 		activity := d.activities[i]
-		if cursor != 0 && activity.sequence >= cursor {
-			continue
-		}
 		if customerID != "" && customerID != "my_customer" && customerID != customer(activity.domain) {
 			continue
 		}
@@ -553,11 +556,11 @@ func (d *Directory) listActivitiesLocked(r *http.Request, userKey string) (any, 
 			break
 		}
 		items = append(items, clone(activity.data))
-		last = activity.sequence
+		last = &d.activities[i]
 	}
 	result := object{"kind": "reports#activities", "items": items}
 	if hasMore {
-		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte("after:" + strconv.FormatUint(last, 10)))
+		result["nextPageToken"] = base64.RawURLEncoding.EncodeToString([]byte("after:" + strconv.FormatUint(last.sequence, 10) + ":" + strconv.FormatInt(last.at.UnixNano(), 10)))
 	}
 	return result, 200, nil
 }
