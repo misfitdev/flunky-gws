@@ -28,6 +28,10 @@ func TestReissueSkipsBearerNearExpiry(t *testing.T) {
 	if got, _, ok := a.reissue(key, now); ok {
 		t.Fatalf("reissued a bearer with 30s left: %q", got)
 	}
+	// The near-expiry bearer stays valid for callers that already hold it.
+	if _, live := a.tokens[sha256.Sum256([]byte(bearer))]; !live {
+		t.Fatal("renewal revoked a still-valid bearer")
+	}
 	fresh, _ := a.issue(subject, "client", []string{"scope"}, now)
 	a.exchanged[key] = exchangedAssertion{bearer: fresh, tokenHash: sha256.Sum256([]byte(fresh))}
 	if got, expires, ok := a.reissue(key, now); !ok || got != fresh || expires.Sub(now) < minReissueLifetime {

@@ -25,6 +25,7 @@ func TestWebhookDialUsesOnlyPermittedResolvedAddress(t *testing.T) {
 		{"fixture.test", []string{"192.168.10.2"}, []string{"192.168.10.2:443"}},
 		{"localhost", []string{"192.168.10.2", "::1"}, []string{"[::1]:443"}},
 		{"127.0.0.1", nil, []string{"127.0.0.1:443"}},
+		{"::1%lo0", nil, []string{"[::1%lo0]:443"}},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			var calls []string

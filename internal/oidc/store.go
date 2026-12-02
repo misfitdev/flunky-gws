@@ -16,8 +16,13 @@ import (
 )
 
 type User struct {
-	ID         string
-	Email      string
+	ID    string
+	Email string
+	// Epoch and Generation change when the account is deactivated or renamed
+	// and when Workspace state is replaced; codes and tokens bound to other
+	// values are no longer valid.
+	Epoch      uint64
+	Generation uint64
 	Name       string
 	GivenName  string
 	FamilyName string

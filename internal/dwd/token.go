@@ -108,21 +108,31 @@ const minReissueLifetime = time.Minute
 // that bearer is still live. Revocation, grant changes, subject changes, and
 // expiry remove the bearer, so a replay after any of them issues a new one.
 func (a *Authority) reissue(key [32]byte, now time.Time) (string, time.Time, bool) {
-	for hash, prior := range a.exchanged {
-		if token, live := a.tokens[prior.tokenHash]; !live || !now.Before(token.Expires) {
-			delete(a.exchanged, hash)
-		}
-	}
 	prior, ok := a.exchanged[key]
 	if !ok {
+		// Prune only on a miss so cache hits stay O(1) under the request lock.
+		for hash, entry := range a.exchanged {
+			if token, live := a.tokens[entry.tokenHash]; !live || !now.Before(token.Expires) {
+				delete(a.exchanged, hash)
+			}
+		}
 		return "", time.Time{}, false
 	}
-	token := a.tokens[prior.tokenHash]
+	token, live := a.tokens[prior.tokenHash]
+	if !live {
+		delete(a.exchanged, key)
+		return "", time.Time{}, false
+	}
 	subject, active := a.store.DWDSubject(token.SubjectID)
-	// OAuth clients ignore expires_in <= 0 and would cache a bearer about to
-	// expire, so a bearer near expiry is not handed out again.
-	if !active || !token.current(subject) || token.Expires.Sub(now) < minReissueLifetime {
+	if !active || !token.current(subject) {
 		delete(a.tokens, prior.tokenHash)
+		delete(a.exchanged, key)
+		return "", time.Time{}, false
+	}
+	// OAuth clients ignore expires_in <= 0 and would cache a bearer about to
+	// expire. Issue a fresh one instead, but leave the old bearer valid for
+	// callers that already hold it.
+	if token.Expires.Sub(now) < minReissueLifetime {
 		delete(a.exchanged, key)
 		return "", time.Time{}, false
 	}

@@ -143,7 +143,7 @@ func (s *Server) mintReservedToken(code authorizationCode) (access, idToken stri
 		}
 	}()
 	user, active := s.store.OIDCUser(code.user.ID)
-	if !active || user.Email != code.user.Email {
+	if !active || !sameSubject(user, code.user) {
 		return "", "", errInactiveSubject
 	}
 	code.user = user
@@ -182,11 +182,17 @@ func (s *Server) userInfo(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if ok {
-		if user, active := s.store.OIDCUser(token.user.ID); active && user.Email == token.user.Email {
+		if user, active := s.store.OIDCUser(token.user.ID); active && sameSubject(user, token.user) {
 			writeJSON(w, http.StatusOK, s.identityClaims(user, token.scopes))
 			return
 		}
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 	oauthError(w, http.StatusUnauthorized, "invalid_token")
+}
+
+// sameSubject reports whether current is still the account a code or token
+// was issued to. Profile fields may change; identity and lifecycle may not.
+func sameSubject(current, issued User) bool {
+	return current.Email == issued.Email && current.Epoch == issued.Epoch && current.Generation == issued.Generation
 }

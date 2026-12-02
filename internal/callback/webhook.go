@@ -63,7 +63,7 @@ func allowedAddress(host string, ip netip.Addr) bool {
 		return ip.IsLoopback()
 	}
 	if literal, err := netip.ParseAddr(host); err == nil && literal.Unmap().IsLoopback() {
-		return ip == literal.Unmap()
+		return ip == literal.Unmap().WithZone("")
 	}
 	if configuredHost(host) {
 		return ip.IsLoopback() || ip.IsGlobalUnicast()
